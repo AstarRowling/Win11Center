@@ -179,6 +179,8 @@ namespace Win11Center
             // 2. Verify legitimate apps & File Explorer ARE allowed
             assert("Allow File Explorer (explorer / CabinetWClass)",
                 WindowFilter.EvaluateIdentity("explorer", "CabinetWClass", true, null).Allowed, "");
+            assert("Allow File Explorer copy/move progress (explorer / OperationStatusWindow)",
+                WindowFilter.EvaluateIdentity("explorer", "OperationStatusWindow", true, null).Allowed, "");
             assert("Allow Notepad (notepad / Notepad)",
                 WindowFilter.EvaluateIdentity("notepad", "Notepad", true, null).Allowed, "");
             assert("Allow UWP Apps (ApplicationFrameHost / ApplicationFrameWindow)",

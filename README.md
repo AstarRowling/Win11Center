@@ -8,7 +8,7 @@
 - **Per-Monitor DPI V2 与跨屏校准**：原生声明混合 DPI 感知，跨不同缩放比例的显示器移动窗口时自动进行同步与异步二次校准；同时支持新窗口加载撑大后的二次位置补正。
 - **可选垂直视觉重心**：默认严格居中（50%），也可在设置中开启「垂直位置略偏上」，让大屏或带鱼屏上的窗口视觉更舒适。
 - **深度屏蔽 Win11 系统组件与分屏保护**：
-  - 对 `explorer.exe` 采用**白名单策略**（仅放行文件资源管理器 `CabinetWClass`），彻底杜绝任务栏、**隐藏图标折叠窗**（`TopLevelWindowForOverflowXamlIsland` / `NotifyIconOverflowWindow`）、桌面与预览浮层被居中。
+  - 对 `explorer.exe` 采用**白名单策略**（放行文件资源管理器 `CabinetWClass` 与文件复制/移动进度窗 `OperationStatusWindow`），彻底杜绝任务栏、**隐藏图标折叠窗**（`TopLevelWindowForOverflowXamlIsland` / `NotifyIconOverflowWindow`）、桌面与预览浮层被居中。
   - 内置屏蔽搜索栏（`SearchHost`）、开始菜单（`StartMenuExperienceHost`）、通知中心/快速设置（`ShellExperienceHost`）、小组件（`Widgets`）、输入法/剪贴板/Emoji 面板（`TextInputHost`）、DWM 隐藏挂起窗口（`DWMWA_CLOAKED`）、全屏游戏/视频，以及常见悬浮启动器（PowerToys Run、Flow Launcher、uTools、Listary 等）。
   - 自动居中模式下自动保护 **Win11 贴靠分屏（Snap）** 窗口不被拉偏；手动按快捷键仍可按需居中。
 - **可控的自动居中**：

@@ -126,8 +126,9 @@ namespace Win11Center
                 if (string.Equals(proc, "explorer", StringComparison.OrdinalIgnoreCase))
                 {
                     bool isFileExplorer = string.Equals(cls, "CabinetWClass", StringComparison.OrdinalIgnoreCase);
+                    bool isOperationStatus = string.Equals(cls, "OperationStatusWindow", StringComparison.OrdinalIgnoreCase);
                     bool isStandardExplorerDialog = !isAutoMode && string.Equals(cls, "#32770", StringComparison.OrdinalIgnoreCase);
-                    if (!isFileExplorer && !isStandardExplorerDialog)
+                    if (!isFileExplorer && !isOperationStatus && !isStandardExplorerDialog)
                     {
                         return FilterDecision.Deny("Blocked non-FileExplorer shell window from explorer.exe (" + cls + ")");
                     }
@@ -218,7 +219,8 @@ namespace Win11Center
             if (isAutoMode)
             {
                 IntPtr owner = NativeMethods.GetWindow(hwnd, NativeMethods.GW_OWNER);
-                if (owner != IntPtr.Zero && (config == null || !config.AutoCenterDialogs))
+                bool isOperationStatus = string.Equals(className, "OperationStatusWindow", StringComparison.OrdinalIgnoreCase);
+                if (owner != IntPtr.Zero && !isOperationStatus && (config == null || !config.AutoCenterDialogs))
                 {
                     return FilterDecision.Deny("Owned dialog/popup skipped in auto mode");
                 }
