@@ -67,6 +67,7 @@ namespace Win11Center
         private ListBox _lstExcluded;
         private TextBox _txtProcessName;
         private Label _lblStatus;
+        private Control _hoveredDisabledControl;
 
         public SettingsForm(
             AppConfig currentConfig,
@@ -198,9 +199,15 @@ namespace Win11Center
             MaximizeBox = false;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(560, 626);
+            ClientSize = new Size(560, 604);
             BackColor = Color.FromArgb(249, 249, 249);
             Icon = IconFactory.CreateWindowIcon(_workingConfig.AutoCenterEnabled);
+
+            _toolTip = new ToolTip();
+            _toolTip.InitialDelay = 350;
+            _toolTip.ReshowDelay = 120;
+            _toolTip.AutoPopDelay = 20000;
+            _toolTip.ShowAlways = true;
 
             int pad = 16;
             int fullW = ClientSize.Width - pad * 2;
@@ -210,21 +217,31 @@ namespace Win11Center
 
             // --- Group 1: Hotkey ---
             ThemedGroupBox grpHotkeys = new ThemedGroupBox();
-            grpHotkeys.Text = "全局快捷键（点击输入框按下按键或组合键，Backspace 清空）";
+            grpHotkeys.Text = "全局快捷键（点击输入框录制）";
             grpHotkeys.Location = new Point(pad, y);
             grpHotkeys.Size = new Size(fullW, 66);
             Controls.Add(grpHotkeys);
+
+            string centerHotkeyTip =
+                "点击输入框后直接按下想要的按键即可录制，按 Backspace / Delete 清空，按 Esc 退出录制。\n" +
+                "支持的快捷键类型：\n" +
+                "• 单击修饰键（默认左 Ctrl，自动忽略长按、组合键及 Ctrl+鼠标/滚轮操作）\n" +
+                "• 纯修饰键组合（如 Ctrl + Win）\n" +
+                "• 常规组合键（如 Alt + G、Ctrl + Shift + C）\n" +
+                "• 独立功能键（F1~F24、Pause、ScrollLock）";
 
             Label lblCenterHk = new Label();
             lblCenterHk.Text = "居中当前窗口：";
             lblCenterHk.AutoSize = true;
             lblCenterHk.Location = new Point(14, 30);
             grpHotkeys.Controls.Add(lblCenterHk);
+            _toolTip.SetToolTip(lblCenterHk, centerHotkeyTip);
 
             _centerHotkeyBox = new HotkeyBox();
             _centerHotkeyBox.Location = new Point(145, 26);
             _centerHotkeyBox.Size = new Size(rightBtnX - 8 - 145, 25);
             grpHotkeys.Controls.Add(_centerHotkeyBox);
+            _toolTip.SetToolTip(_centerHotkeyBox, centerHotkeyTip);
 
             Button btnResetCenterHk = new Button();
             btnResetCenterHk.Text = "恢复默认";
@@ -235,6 +252,7 @@ namespace Win11Center
                 _centerHotkeyBox.Binding = AppConfig.CreateDefaultCenterHotkey();
             };
             grpHotkeys.Controls.Add(btnResetCenterHk);
+            _toolTip.SetToolTip(btnResetCenterHk, "将居中快捷键恢复为默认的「左 Ctrl」（单击触发）。");
 
             y += grpHotkeys.Height + 10;
 
@@ -242,45 +260,81 @@ namespace Win11Center
             ThemedGroupBox grpBehavior = new ThemedGroupBox();
             grpBehavior.Text = "自动居中与行为";
             grpBehavior.Location = new Point(pad, y);
-            grpBehavior.Size = new Size(fullW, 288);
+            grpBehavior.Size = new Size(fullW, 266);
             Controls.Add(grpBehavior);
 
             _chkAutoCenter = new CheckBox();
-            _chkAutoCenter.Text = "启用自动居中（新打开的窗口首次显示时自动居中）";
+            _chkAutoCenter.Text = "启用自动居中";
             _chkAutoCenter.AutoSize = true;
             _chkAutoCenter.Location = new Point(14, 26);
             _chkAutoCenter.CheckedChanged += delegate { UpdateAutoCenterControlsState(); };
             grpBehavior.Controls.Add(_chkAutoCenter);
+            _toolTip.SetToolTip(
+                _chkAutoCenter,
+                "新打开的窗口首次显示时自动居中到目标显示器。\n" +
+                "• 每个窗口仅自动居中一次，手动拖走后不会反复拉回；\n" +
+                "• 若窗口打开后因加载内容而改变尺寸，会自动进行一次位置补正；\n" +
+                "• 自动保护 Win11 贴靠分屏（Snap）、最大化与全屏窗口，不会误拉偏。");
 
             _chkAutoOnFocus = new CheckBox();
-            _chkAutoOnFocus.Text = "每次切换/聚焦到窗口时也自动居中（拖动窗口时不会打断）";
+            _chkAutoOnFocus.Text = "切换或聚焦窗口时自动居中";
             _chkAutoOnFocus.AutoSize = true;
             _chkAutoOnFocus.Location = new Point(34, 54);
             grpBehavior.Controls.Add(_chkAutoOnFocus);
+            _toolTip.SetToolTip(
+                _chkAutoOnFocus,
+                "每次通过点击任务栏、Alt + Tab 或鼠标点击切换到其他窗口时，自动将其居中。\n" +
+                "• 按住鼠标左键拖动窗口标题栏时会自动避让并取消居中，不会打断拖动；\n" +
+                "• 仅在「启用自动居中」开启时生效。");
 
             _chkAutoDialogs = new CheckBox();
-            _chkAutoDialogs.Text = "自动居中时也包含软件附带的弹窗对话框（默认关闭以防误触）";
+            _chkAutoDialogs.Text = "自动居中软件弹窗对话框";
             _chkAutoDialogs.AutoSize = true;
             _chkAutoDialogs.Location = new Point(34, 82);
             grpBehavior.Controls.Add(_chkAutoDialogs);
+            _toolTip.SetToolTip(
+                _chkAutoDialogs,
+                "自动居中模式下，是否同时处理软件附带的从属弹窗（如设置窗、另存为、确认框等）。\n" +
+                "• 默认关闭，以避免部分软件的自定义悬浮面板或定位弹窗被拉偏；\n" +
+                "• 文件资源管理器的复制/移动进度窗不受此项限制，始终参与自动居中；\n" +
+                "• 仅在「启用自动居中」开启时生效。");
 
             _chkRestoreMax = new CheckBox();
-            _chkRestoreMax.Text = "手动按快捷键时，先退出最大化（还原成普通窗口）再居中";
+            _chkRestoreMax.Text = "最大化窗口按快捷键时先还原再居中";
             _chkRestoreMax.AutoSize = true;
             _chkRestoreMax.Location = new Point(14, 110);
             grpBehavior.Controls.Add(_chkRestoreMax);
+            _toolTip.SetToolTip(
+                _chkRestoreMax,
+                "控制当前窗口处于最大化状态时，手动按下居中快捷键的行为：\n" +
+                "• 关闭（默认）：直接跳过最大化窗口，保持其最大化状态不变；\n" +
+                "• 开启：先取消最大化（还原为普通窗口大小），再立刻居中到目标显示器。\n" +
+                "注意：此项仅对手动快捷键生效，自动居中模式始终跳过最大化窗口。");
 
             _chkVisualBias = new CheckBox();
-            _chkVisualBias.Text = "垂直位置略偏上（视觉重心居中，适合大屏/带鱼屏）";
+            _chkVisualBias.Text = "垂直位置略偏上（视觉重心）";
             _chkVisualBias.AutoSize = true;
             _chkVisualBias.Location = new Point(14, 138);
             grpBehavior.Controls.Add(_chkVisualBias);
+            _toolTip.SetToolTip(
+                _chkVisualBias,
+                "调整窗口在屏幕垂直方向的居中比例：\n" +
+                "• 关闭（默认）：严格几何居中，上下留白各占 50%；\n" +
+                "• 开启：按视觉重心略微上移（顶部留白 42%、底部留白 58%），适合大屏或带鱼屏。");
+
+            string monitorModeTip =
+                "决定将窗口居中到哪块屏幕的工作区（已自动排除任务栏区域）：\n" +
+                "• 窗口当前所在的显示器：在窗口原本所在的屏幕上就地居中；\n" +
+                "• 始终居中到主显示器：将任意屏幕上的窗口都拉回主显示器居中；\n" +
+                "• 鼠标指针所在的显示器：居中到当前鼠标光标所在的屏幕，适合多屏快速归位。\n" +
+                "跨不同缩放比例（DPI）的显示器移动时会自动进行二次位置校准。";
 
             Label lblMon = new Label();
             lblMon.Text = "目标显示器：";
             lblMon.AutoSize = true;
             lblMon.Location = new Point(14, 171);
             grpBehavior.Controls.Add(lblMon);
+            _toolTip.SetToolTip(lblMon, monitorModeTip);
 
             _cmbMonitorMode = new ComboBox();
             _cmbMonitorMode.DropDownStyle = ComboBoxStyle.DropDownList;
@@ -290,32 +344,84 @@ namespace Win11Center
             _cmbMonitorMode.Items.Add("始终居中到主显示器");
             _cmbMonitorMode.Items.Add("鼠标指针所在的显示器");
             grpBehavior.Controls.Add(_cmbMonitorMode);
+            _toolTip.SetToolTip(_cmbMonitorMode, monitorModeTip);
 
             _chkStartup = new CheckBox();
             _chkStartup.Text = "开机自动启动";
             _chkStartup.AutoSize = true;
             _chkStartup.Location = new Point(356, 170);
             grpBehavior.Controls.Add(_chkStartup);
+            _toolTip.SetToolTip(
+                _chkStartup,
+                "随 Windows 登录自动在后台静默启动：\n" +
+                "• 管理员权限下开启：创建系统计划任务，开机免 UAC 弹窗直接以管理员身份启动；\n" +
+                "• 普通权限下开启：写入当前用户注册表启动项（HKCU\\...\\Run）。\n" +
+                "移动 Win11Center.exe 位置后重新运行，会自动同步更新自启路径。");
 
             Label lblBuiltInBlock = new Label();
             lblBuiltInBlock.Text =
-                "已内置自动屏蔽（以下界面不会被居中）：\n" +
-                "• 系统界面：任务栏、开始菜单、搜索栏、桌面、小组件、输入法/表情/剪贴板，\n" +
-                "  以及右下角通知中心、快捷设置和托盘隐藏图标弹窗\n" +
-                "• 特殊窗口：最小化/最大化、贴靠分屏（自动模式）、全屏游戏/视频及右键小浮层";
+                "已内置屏蔽：系统界面（任务栏、开始菜单、通知与托盘弹窗等）、全屏应用及自动模式分屏。\n" +
+                "提示：将鼠标悬停在任意选项或此处，可查看详细说明。";
             lblBuiltInBlock.ForeColor = Color.FromArgb(95, 95, 95);
             lblBuiltInBlock.Tag = "muted";
             _mutedSmallFont = new Font("Segoe UI", 8.5f, FontStyle.Regular);
             lblBuiltInBlock.Font = _mutedSmallFont;
             lblBuiltInBlock.Location = new Point(14, 202);
-            lblBuiltInBlock.Size = new Size(fullW - 28, 78);
+            lblBuiltInBlock.Size = new Size(fullW - 28, 56);
             grpBehavior.Controls.Add(lblBuiltInBlock);
+            _toolTip.SetToolTip(
+                lblBuiltInBlock,
+                "以下窗口已被内置规则自动屏蔽，不会被误居中：\n" +
+                "• 系统壳层界面：任务栏、桌面、开始菜单、搜索栏、通知中心、快捷设置、\n" +
+                "  托盘隐藏图标折叠窗、小组件、输入法/表情/剪贴板、截图工具栏等；\n" +
+                "• explorer.exe 白名单：仅放行文件资源管理器窗口与复制/移动进度窗；\n" +
+                "• 常见悬浮启动器：PowerToys Run / Command Palette、Flow Launcher、uTools、Listary、Wox；\n" +
+                "• 特殊状态窗口：最小化窗口、最大化窗口（除非上方开启手动还原）、\n" +
+                "  自动模式下的 Win11 贴靠分屏窗口、全屏游戏/视频、右键菜单与无边框小浮层。");
+
+            // Allow tooltips to display even when auto-center sub-options are disabled
+            grpBehavior.MouseMove += delegate(object sender, MouseEventArgs me)
+            {
+                if (_toolTip == null)
+                {
+                    return;
+                }
+                Control child = grpBehavior.GetChildAtPoint(me.Location, GetChildAtPointSkip.Invisible);
+                if (child != null && !child.Enabled)
+                {
+                    if (_hoveredDisabledControl != child)
+                    {
+                        _hoveredDisabledControl = child;
+                        string tip = _toolTip.GetToolTip(child);
+                        if (!string.IsNullOrEmpty(tip))
+                        {
+                            _toolTip.Show(tip, grpBehavior, me.X + 16, me.Y + 18, 20000);
+                        }
+                    }
+                }
+                else if (_hoveredDisabledControl != null)
+                {
+                    _hoveredDisabledControl = null;
+                    _toolTip.Hide(grpBehavior);
+                }
+            };
+            grpBehavior.MouseLeave += delegate
+            {
+                if (_hoveredDisabledControl != null)
+                {
+                    _hoveredDisabledControl = null;
+                    if (_toolTip != null)
+                    {
+                        _toolTip.Hide(grpBehavior);
+                    }
+                }
+            };
 
             y += grpBehavior.Height + 10;
 
             // --- Group 3: Excluded Processes ---
             ThemedGroupBox grpExclude = new ThemedGroupBox();
-            grpExclude.Text = "自定义排除进程（不参与自动/手动居中，填写进程名如 WeChat）";
+            grpExclude.Text = "自定义排除进程（如 WeChat）";
             grpExclude.Location = new Point(pad, y);
             grpExclude.Size = new Size(fullW, 148);
             Controls.Add(grpExclude);
@@ -326,6 +432,11 @@ namespace Win11Center
             _lstExcluded.SelectionMode = SelectionMode.MultiExtended;
             _lstExcluded.KeyDown += OnExcludedListKeyDown;
             grpExclude.Controls.Add(_lstExcluded);
+            _toolTip.SetToolTip(
+                _lstExcluded,
+                "列表中的进程将完全跳过自动居中与手动快捷键居中。\n" +
+                "• 支持 Ctrl / Shift 多选；\n" +
+                "• 按 Delete 或 Backspace 键可快速移除选中项。");
 
             Button btnPickWindow = new Button();
             btnPickWindow.Text = "从运行窗口选择";
@@ -333,6 +444,7 @@ namespace Win11Center
             btnPickWindow.Size = new Size(rightBtnW, 30);
             btnPickWindow.Click += OnPickRunningProcess;
             grpExclude.Controls.Add(btnPickWindow);
+            _toolTip.SetToolTip(btnPickWindow, "扫描当前运行中的可居中应用窗口，支持搜索过滤与 Ctrl/Shift 多选，快速加入排除名单。");
 
             Button btnRemoveExclude = new Button();
             btnRemoveExclude.Text = "移除选中";
@@ -340,11 +452,16 @@ namespace Win11Center
             btnRemoveExclude.Size = new Size(rightBtnW, 30);
             btnRemoveExclude.Click += OnRemoveExcludedProcess;
             grpExclude.Controls.Add(btnRemoveExclude);
+            _toolTip.SetToolTip(btnRemoveExclude, "将左侧列表中当前选中的进程移出排除名单（也可直接按 Delete 键）。");
 
             _txtProcessName = new TextBox();
             _txtProcessName.Location = new Point(14, 110);
             _txtProcessName.Size = new Size(rightBtnX - 8 - 14, 25);
             grpExclude.Controls.Add(_txtProcessName);
+            _toolTip.SetToolTip(
+                _txtProcessName,
+                "输入要排除的进程名（不区分大小写，可省略 .exe 后缀，如 WeChat）。\n" +
+                "支持用逗号或分号一次输入多个进程名，按回车可直接添加。");
 
             Button btnAddExclude = new Button();
             btnAddExclude.Text = "添加进程";
@@ -352,6 +469,7 @@ namespace Win11Center
             btnAddExclude.Size = new Size(rightBtnW, 27);
             btnAddExclude.Click += OnAddExcludedProcess;
             grpExclude.Controls.Add(btnAddExclude);
+            _toolTip.SetToolTip(btnAddExclude, "将左侧输入框中的进程名添加到排除列表（在输入框内直接按回车同样有效）。");
 
             y += grpExclude.Height + 10;
 
@@ -363,13 +481,16 @@ namespace Win11Center
             _lblStatus.Tag = "muted";
             _lblStatus.Location = new Point(pad, y + 2);
             _lblStatus.Text = elevated
-                ? "当前权限：管理员（可居中任务管理器等高权限窗口）"
-                : "当前权限：普通权限（可居中普通窗口，高权限窗口需点下方按钮提权）";
+                ? "当前权限：管理员（可居中高权限窗口）"
+                : "当前权限：普通权限（无法居中管理员窗口）";
             Controls.Add(_lblStatus);
+            _toolTip.SetToolTip(
+                _lblStatus,
+                elevated
+                    ? "当前以管理员权限运行，可以居中任务管理器、设备管理器、管理员终端等高权限窗口，\n且开启「开机自动启动」时会创建免 UAC 计划任务。"
+                    : "受 Windows UIPI 安全机制限制，普通权限下无法移动以管理员身份运行的窗口（如任务管理器）。\n如需支持，可点击下方「以管理员身份重启」进行提权。");
 
             y += 28;
-
-            _toolTip = new ToolTip();
 
             int leftBtnX = pad;
             Button btnTestCenter = new Button();
@@ -378,6 +499,7 @@ namespace Win11Center
             btnTestCenter.Size = new Size(118, 32);
             btnTestCenter.Click += OnTestCenterSelf;
             Controls.Add(btnTestCenter);
+            _toolTip.SetToolTip(btnTestCenter, "立即按当前界面上的配置（无需先保存）对本设置窗口执行一次视觉居中，用于预览效果。");
             leftBtnX += 118 + 6;
 
             if (!elevated)
@@ -388,7 +510,7 @@ namespace Win11Center
                 btnElevate.Size = new Size(128, 32);
                 btnElevate.Click += OnRestartElevated;
                 Controls.Add(btnElevate);
-                _toolTip.SetToolTip(btnElevate, "以管理员身份重启 Win11Center，以支持居中任务管理器等高权限窗口");
+                _toolTip.SetToolTip(btnElevate, "通过 UAC 提权以管理员身份重启 Win11Center，以支持居中任务管理器等高权限窗口，\n并支持免 UAC 计划任务开机自启。");
                 leftBtnX += 128 + 6;
             }
 
@@ -400,7 +522,7 @@ namespace Win11Center
             btnClean.Size = new Size(78, 32);
             btnClean.Click += OnCleanAndExitClick;
             Controls.Add(btnClean);
-            _toolTip.SetToolTip(btnClean, "删除所有注册表配置项、取消开机自启并退出程序");
+            _toolTip.SetToolTip(btnClean, "删除注册表配置项（HKCU\\Software\\Win11Center）、取消开机自启并退出程序；\n退出后直接删除 Win11Center.exe 即可彻底卸载，不留残留。");
 
             Button btnCancel = new Button();
             btnCancel.Text = "取消";
@@ -408,6 +530,7 @@ namespace Win11Center
             btnCancel.Size = new Size(68, 32);
             btnCancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
             Controls.Add(btnCancel);
+            _toolTip.SetToolTip(btnCancel, "放弃本次未保存的修改并关闭设置窗口（快捷键将恢复为修改前的绑定）。");
 
             Button btnSave = new Button();
             btnSave.Text = "保存并应用";
@@ -415,6 +538,7 @@ namespace Win11Center
             btnSave.Size = new Size(92, 32);
             btnSave.Click += OnSaveClick;
             Controls.Add(btnSave);
+            _toolTip.SetToolTip(btnSave, "立即生效并保存所有设置到当前用户注册表（不生成磁盘配置文件），随后关闭设置窗口。");
 
             AcceptButton = btnSave;
             CancelButton = btnCancel;
@@ -450,6 +574,10 @@ namespace Win11Center
             bool enabled = _chkAutoCenter.Checked;
             _chkAutoOnFocus.Enabled = enabled;
             _chkAutoDialogs.Enabled = enabled;
+            if (enabled)
+            {
+                _hoveredDisabledControl = null;
+            }
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
