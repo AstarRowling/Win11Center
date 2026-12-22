@@ -200,7 +200,7 @@ namespace Win11Center
             StartPosition = FormStartPosition.CenterScreen;
             ClientSize = new Size(560, 626);
             BackColor = Color.FromArgb(249, 249, 249);
-            Icon = IconFactory.CreateTrayIcon(_workingConfig.AutoCenterEnabled);
+            Icon = IconFactory.CreateWindowIcon(_workingConfig.AutoCenterEnabled);
 
             int pad = 16;
             int fullW = ClientSize.Width - pad * 2;

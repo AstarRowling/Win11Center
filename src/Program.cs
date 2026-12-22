@@ -305,9 +305,18 @@ namespace Win11Center
                 testForm.Close();
             }
 
-            // 6. Verify SettingsForm instantiation and layout lifecycle
+            // 6. Verify SettingsForm instantiation and multi-DPI icon creation
             try
             {
+                using (Icon trayIc = IconFactory.CreateTrayIcon(true))
+                using (Icon winIc = IconFactory.CreateWindowIcon(true))
+                using (Icon winIc96 = new Icon(winIc, 96, 96))
+                {
+                    assert("High-DPI tray & multi-size window icon creation",
+                        trayIc.Handle != IntPtr.Zero && winIc96.Width == 96 && winIc96.Height == 96,
+                        "tray=" + trayIc.Width + "x" + trayIc.Height + ", win96=" + winIc96.Width + "x" + winIc96.Height);
+                }
+
                 using (SettingsForm sf = new SettingsForm(new AppConfig(), null, null, null, null))
                 {
                     IntPtr h = sf.Handle;
