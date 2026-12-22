@@ -1,6 +1,9 @@
 using System;
 using System.Diagnostics;
+using System.IO;
+using System.Security;
 using System.Security.Principal;
+using System.Text;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -42,9 +45,14 @@ namespace Win11Center
                 {
                     if (IsElevated())
                     {
-                        string taskCmd = GetScheduledTaskCommandPath();
-                        if (!string.IsNullOrEmpty(taskCmd) &&
-                            !string.Equals(taskCmd, currentExe, StringComparison.OrdinalIgnoreCase))
+                        string taskXml = GetScheduledTaskXml();
+                        string taskCmd = ExtractScheduledTaskCommandPath(taskXml);
+                        bool pathChanged = !string.IsNullOrEmpty(taskCmd) &&
+                            !string.Equals(taskCmd, currentExe, StringComparison.OrdinalIgnoreCase);
+                        bool needsSettingsUpgrade = !string.IsNullOrEmpty(taskXml) &&
+                            (taskXml.IndexOf("<DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                             taskXml.IndexOf("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", StringComparison.OrdinalIgnoreCase) < 0);
+                        if (pathChanged || needsSettingsUpgrade)
                         {
                             string ignored;
                             CreateOrUpdateScheduledTask(currentExe, out ignored);
@@ -234,10 +242,19 @@ namespace Win11Center
             return RunSchtasks("/Query /TN \"" + TaskName + "\"", out ignored) == 0;
         }
 
-        private static string GetScheduledTaskCommandPath()
+        private static string GetScheduledTaskXml()
         {
             string xml;
             if (RunSchtasks("/Query /TN \"" + TaskName + "\" /XML", out xml) != 0 || string.IsNullOrEmpty(xml))
+            {
+                return string.Empty;
+            }
+            return xml;
+        }
+
+        private static string ExtractScheduledTaskCommandPath(string xml)
+        {
+            if (string.IsNullOrEmpty(xml))
             {
                 return string.Empty;
             }
@@ -263,20 +280,114 @@ namespace Win11Center
             return ExtractExePath(rawCmd);
         }
 
+        private static string GetCurrentUserPrincipalId()
+        {
+            try
+            {
+                using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+                {
+                    if (identity != null)
+                    {
+                        if (identity.User != null && !string.IsNullOrEmpty(identity.User.Value))
+                        {
+                            return identity.User.Value;
+                        }
+                        if (!string.IsNullOrEmpty(identity.Name))
+                        {
+                            return identity.Name;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return Environment.UserDomainName + "\\" + Environment.UserName;
+        }
+
+        private static string BuildScheduledTaskXml(string exePath, string userId)
+        {
+            string escapedExe = SecurityElement.Escape(exePath);
+            string escapedUser = SecurityElement.Escape(userId);
+            return
+                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
+                "  <Triggers>\r\n" +
+                "    <LogonTrigger>\r\n" +
+                "      <Enabled>true</Enabled>\r\n" +
+                "      <UserId>" + escapedUser + "</UserId>\r\n" +
+                "    </LogonTrigger>\r\n" +
+                "  </Triggers>\r\n" +
+                "  <Principals>\r\n" +
+                "    <Principal id=\"Author\">\r\n" +
+                "      <UserId>" + escapedUser + "</UserId>\r\n" +
+                "      <LogonType>InteractiveToken</LogonType>\r\n" +
+                "      <RunLevel>HighestAvailable</RunLevel>\r\n" +
+                "    </Principal>\r\n" +
+                "  </Principals>\r\n" +
+                "  <Settings>\r\n" +
+                "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n" +
+                "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n" +
+                "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n" +
+                "    <AllowHardTerminate>true</AllowHardTerminate>\r\n" +
+                "    <StartWhenAvailable>false</StartWhenAvailable>\r\n" +
+                "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n" +
+                "    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n" +
+                "    <Enabled>true</Enabled>\r\n" +
+                "    <Hidden>false</Hidden>\r\n" +
+                "    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n" +
+                "    <WakeToRun>false</WakeToRun>\r\n" +
+                "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n" +
+                "    <Priority>7</Priority>\r\n" +
+                "  </Settings>\r\n" +
+                "  <Actions Context=\"Author\">\r\n" +
+                "    <Exec>\r\n" +
+                "      <Command>" + escapedExe + "</Command>\r\n" +
+                "      <Arguments>--autostart</Arguments>\r\n" +
+                "    </Exec>\r\n" +
+                "  </Actions>\r\n" +
+                "</Task>\r\n";
+        }
+
         private static bool CreateOrUpdateScheduledTask(string exePath, out string error)
         {
-            string args = "/Create /TN \"" + TaskName + "\" /TR \"\\\"" + exePath + "\\\"\" /SC ONLOGON /RL HIGHEST /F";
-            string output;
-            int exitCode = RunSchtasks(args, out output);
-            if (exitCode == 0)
+            string xmlPath = Path.Combine(Path.GetTempPath(), "Win11Center_Task_" + Guid.NewGuid().ToString("N") + ".xml");
+            try
             {
-                error = string.Empty;
-                return true;
+                string xml = BuildScheduledTaskXml(exePath, GetCurrentUserPrincipalId());
+                File.WriteAllText(xmlPath, xml, Encoding.Unicode);
+
+                string args = "/Create /TN \"" + TaskName + "\" /XML \"" + xmlPath + "\" /F";
+                string output;
+                int exitCode = RunSchtasks(args, out output);
+                if (exitCode == 0)
+                {
+                    error = string.Empty;
+                    return true;
+                }
+                error = string.IsNullOrEmpty(output)
+                    ? "创建开机自启计划任务失败（退出码 " + exitCode + "）。"
+                    : output.Trim();
+                return false;
             }
-            error = string.IsNullOrEmpty(output)
-                ? "创建开机自启计划任务失败（退出码 " + exitCode + "）。"
-                : output.Trim();
-            return false;
+            catch (Exception ex)
+            {
+                error = "创建开机自启计划任务失败：" + ex.Message;
+                return false;
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(xmlPath))
+                    {
+                        File.Delete(xmlPath);
+                    }
+                }
+                catch
+                {
+                }
+            }
         }
 
         private static bool DeleteScheduledTask(out string error)
@@ -323,9 +434,18 @@ namespace Win11Center
                     {
                         return -1;
                     }
+                    StringBuilder errBuf = new StringBuilder();
+                    proc.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                    {
+                        if (e.Data != null)
+                        {
+                            errBuf.AppendLine(e.Data);
+                        }
+                    };
+                    proc.BeginErrorReadLine();
                     string stdOut = proc.StandardOutput.ReadToEnd();
-                    string stdErr = proc.StandardError.ReadToEnd();
                     proc.WaitForExit(5000);
+                    string stdErr = errBuf.ToString();
                     output = !string.IsNullOrEmpty(stdOut) ? stdOut : stdErr;
                     if (proc.ExitCode != 0 && !string.IsNullOrEmpty(stdErr))
                     {

@@ -170,7 +170,7 @@ namespace Win11Center
                     CommitBinding(new HotkeyBinding(0, keyCode));
                     return true;
                 }
-                Text = "请搭配修饰键，或单按修饰键 / F1-F12";
+                Text = "请搭配修饰键，或单按修饰键 / F1-F24";
                 return true;
             }
 

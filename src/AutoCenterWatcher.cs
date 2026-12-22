@@ -405,6 +405,7 @@ namespace Win11Center
 
         private void OnCleanupTick(object sender, EventArgs e)
         {
+            WindowCenterEngine.PruneDeadPlacedPositions();
             if (_seenWindows.Count == 0)
             {
                 return;

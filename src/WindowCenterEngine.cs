@@ -66,6 +66,39 @@ namespace Win11Center
             LastPlacedPositions.Remove(hwnd);
         }
 
+        public static void PruneDeadPlacedPositions()
+        {
+            if (LastPlacedPositions.Count == 0)
+            {
+                return;
+            }
+            List<IntPtr> dead = null;
+            foreach (IntPtr h in LastPlacedPositions.Keys)
+            {
+                if (!NativeMethods.IsWindow(h))
+                {
+                    if (dead == null) dead = new List<IntPtr>();
+                    dead.Add(h);
+                }
+            }
+            if (dead != null)
+            {
+                for (int i = 0; i < dead.Count; i++)
+                {
+                    LastPlacedPositions.Remove(dead[i]);
+                }
+            }
+        }
+
+        private static void RecordPlacedPosition(IntPtr hwnd, int x, int y)
+        {
+            if (LastPlacedPositions.Count >= 64 && !LastPlacedPositions.ContainsKey(hwnd))
+            {
+                PruneDeadPlacedPositions();
+            }
+            LastPlacedPositions[hwnd] = new NativeMethods.POINT { X = x, Y = y };
+        }
+
         public static void CancelAllPendingDpiTimers()
         {
             foreach (KeyValuePair<IntPtr, Timer> pair in PendingDpiTimers)
@@ -131,7 +164,7 @@ namespace Win11Center
             // Skip redundant move if already pixel-aligned
             if (Math.Abs(winRect.Left - targetX) <= 1 && Math.Abs(winRect.Top - targetY) <= 1)
             {
-                LastPlacedPositions[hwnd] = new NativeMethods.POINT { X = winRect.Left, Y = winRect.Top };
+                RecordPlacedPosition(hwnd, winRect.Left, winRect.Top);
                 return CenterResult.Success(targetX, targetY, "Already centered");
             }
 
@@ -144,7 +177,7 @@ namespace Win11Center
                 return CenterResult.Fail("SetWindowPos failed with Win32 error " + err, accessDenied);
             }
 
-            LastPlacedPositions[hwnd] = new NativeMethods.POINT { X = targetX, Y = targetY };
+            RecordPlacedPosition(hwnd, targetX, targetY);
             int latestWidth = visualWidth;
             int latestHeight = visualHeight;
 
@@ -163,7 +196,7 @@ namespace Win11Center
                     latestWidth = postWidth;
                     latestHeight = postHeight;
                     NativeMethods.SetWindowPos(hwnd, IntPtr.Zero, targetX, targetY, 0, 0, flags);
-                    LastPlacedPositions[hwnd] = new NativeMethods.POINT { X = targetX, Y = targetY };
+                    RecordPlacedPosition(hwnd, targetX, targetY);
                 }
             }
 
@@ -295,7 +328,7 @@ namespace Win11Center
                     uint flags = NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE;
                     if (NativeMethods.SetWindowPos(hwnd, IntPtr.Zero, tx, ty, 0, 0, flags))
                     {
-                        LastPlacedPositions[hwnd] = new NativeMethods.POINT { X = tx, Y = ty };
+                        RecordPlacedPosition(hwnd, tx, ty);
                     }
                 }
             };

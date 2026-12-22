@@ -885,6 +885,7 @@ namespace Win11Center
                 }
             }
 
+            _suppressResumeOnClose = true;
             DialogResult = DialogResult.OK;
             Close();
         }
