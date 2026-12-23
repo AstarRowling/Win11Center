@@ -497,6 +497,16 @@ namespace Win11Center
 
         public static bool IsWindowsDarkMode()
         {
+            return ReadPersonalizeDarkModeValue("AppsUseLightTheme", false);
+        }
+
+        public static bool IsSystemDarkMode()
+        {
+            return ReadPersonalizeDarkModeValue("SystemUsesLightTheme", IsWindowsDarkMode());
+        }
+
+        private static bool ReadPersonalizeDarkModeValue(string valueName, bool fallback)
+        {
             try
             {
                 using (RegistryKey key = Registry.CurrentUser.OpenSubKey(
@@ -504,7 +514,7 @@ namespace Win11Center
                 {
                     if (key != null)
                     {
-                        object val = key.GetValue("AppsUseLightTheme");
+                        object val = key.GetValue(valueName);
                         if (val is int)
                         {
                             return ((int)val) == 0;
@@ -515,7 +525,7 @@ namespace Win11Center
             catch
             {
             }
-            return false;
+            return fallback;
         }
     }
 }

@@ -1,17 +1,121 @@
 using System;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace Win11Center
 {
     internal sealed class TrayAppContext : ApplicationContext
     {
+        private sealed class ThemedMenuRenderer : ToolStripRenderer
+        {
+            public bool DarkMode { get; set; }
+
+            public ThemedMenuRenderer(bool darkMode)
+            {
+                DarkMode = darkMode;
+            }
+
+            protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+            {
+                Color bg = DarkMode ? Color.FromArgb(44, 44, 44) : Color.FromArgb(249, 249, 249);
+                using (SolidBrush b = new SolidBrush(bg))
+                {
+                    e.Graphics.FillRectangle(b, e.AffectedBounds);
+                }
+            }
+
+            protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+            {
+                Color border = DarkMode ? Color.FromArgb(74, 74, 74) : Color.FromArgb(212, 212, 212);
+                Rectangle rect = new Rectangle(0, 0, Math.Max(0, e.AffectedBounds.Width - 1), Math.Max(0, e.AffectedBounds.Height - 1));
+                using (Pen p = new Pen(border, 1f))
+                {
+                    e.Graphics.DrawRectangle(p, rect);
+                }
+            }
+
+            protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+            {
+                if (!e.Item.Selected || !e.Item.Enabled)
+                {
+                    return;
+                }
+                Color hover = DarkMode ? Color.FromArgb(64, 64, 64) : Color.FromArgb(234, 234, 234);
+                Rectangle rect = new Rectangle(4, 1, Math.Max(1, e.Item.Width - 8), Math.Max(1, e.Item.Height - 2));
+                Graphics g = e.Graphics;
+                SmoothingMode prev = g.SmoothingMode;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath path = CreateRoundedRect(rect, 4f))
+                using (SolidBrush b = new SolidBrush(hover))
+                {
+                    g.FillPath(b, path);
+                }
+                g.SmoothingMode = prev;
+            }
+
+            protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+            {
+                Color sep = DarkMode ? Color.FromArgb(68, 68, 68) : Color.FromArgb(224, 224, 224);
+                int y = e.Item.Height / 2;
+                using (Pen p = new Pen(sep, 1f))
+                {
+                    e.Graphics.DrawLine(p, 10, y, Math.Max(10, e.Item.Width - 10), y);
+                }
+            }
+
+            protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+            {
+                e.TextColor = DarkMode ? Color.FromArgb(242, 242, 242) : Color.FromArgb(26, 26, 26);
+                base.OnRenderItemText(e);
+            }
+
+            protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                SmoothingMode prev = g.SmoothingMode;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                Color tickColor = DarkMode ? Color.FromArgb(76, 194, 255) : Color.FromArgb(0, 103, 192);
+                Rectangle r = e.ImageRectangle;
+                float cx = r.Left + r.Width / 2f;
+                float cy = r.Top + r.Height / 2f;
+                float unit = Math.Max(1f, Math.Min(r.Width, r.Height) / 14f);
+                using (Pen p = new Pen(tickColor, Math.Max(1.6f, 1.8f * unit)))
+                {
+                    p.StartCap = LineCap.Round;
+                    p.EndCap = LineCap.Round;
+                    p.LineJoin = LineJoin.Round;
+                    g.DrawLines(p, new PointF[]
+                    {
+                        new PointF(cx - 4.2f * unit, cy + 0.2f * unit),
+                        new PointF(cx - 1.2f * unit, cy + 3.4f * unit),
+                        new PointF(cx + 4.6f * unit, cy - 3.2f * unit)
+                    });
+                }
+                g.SmoothingMode = prev;
+            }
+
+            private static GraphicsPath CreateRoundedRect(Rectangle r, float radius)
+            {
+                float d = radius * 2f;
+                GraphicsPath path = new GraphicsPath();
+                path.AddArc(r.Left, r.Top, d, d, 180, 90);
+                path.AddArc(r.Right - d, r.Top, d, d, 270, 90);
+                path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+                path.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
+                path.CloseFigure();
+                return path;
+            }
+        }
+
         private AppConfig _config;
 
         private readonly HotkeyManager _hotkeyManager;
         private readonly AutoCenterWatcher _autoWatcher;
         private readonly NotifyIcon _trayIcon;
         private readonly ContextMenuStrip _menu;
+        private readonly ThemedMenuRenderer _menuRenderer;
 
         private ToolStripMenuItem _miToggleAuto;
 
@@ -20,6 +124,7 @@ namespace Win11Center
         private Font _settingsMenuFont;
         private Timer _uacNoticeTimer;
         private SettingsForm _settingsForm;
+        private bool _subscribedThemeEvents;
         private bool _disposed;
 
         public TrayAppContext(uint showSettingsMsgId, bool openSettingsOnStart, bool uacDeclinedOnLaunch)
@@ -36,7 +141,12 @@ namespace Win11Center
 
             _autoWatcher = new AutoCenterWatcher(delegate { return _config; });
 
+            _menuRenderer = new ThemedMenuRenderer(StartupManager.IsSystemDarkMode());
             _menu = BuildContextMenu();
+            ApplyMenuTheme(StartupManager.IsSystemDarkMode());
+            SystemEvents.UserPreferenceChanged += OnSystemPreferenceChanged;
+            _subscribedThemeEvents = true;
+
             _trayIcon = new NotifyIcon();
             _trayIcon.ContextMenuStrip = _menu;
             _trayIcon.Visible = true;
@@ -72,25 +182,83 @@ namespace Win11Center
         private ContextMenuStrip BuildContextMenu()
         {
             ContextMenuStrip menu = new ContextMenuStrip();
+            menu.ShowImageMargin = true;
+            menu.ShowCheckMargin = false;
+            menu.Padding = new Padding(0, 4, 0, 4);
+            menu.Renderer = _menuRenderer;
+            menu.HandleCreated += delegate
+            {
+                NativeMethods.TrySetRoundedSmallCorners(menu.Handle);
+            };
+            menu.Opening += delegate
+            {
+                ApplyMenuTheme(StartupManager.IsSystemDarkMode());
+                if (menu.IsHandleCreated)
+                {
+                    NativeMethods.TrySetRoundedSmallCorners(menu.Handle);
+                }
+            };
 
             _miToggleAuto = new ToolStripMenuItem("启用自动居中");
             _miToggleAuto.CheckOnClick = false;
+            _miToggleAuto.Padding = new Padding(0, 3, 0, 3);
             _miToggleAuto.Click += delegate { OnToggleAutoCenter(); };
             menu.Items.Add(_miToggleAuto);
 
             ToolStripMenuItem miSettings = new ToolStripMenuItem("设置...");
             _settingsMenuFont = new Font(miSettings.Font, FontStyle.Bold);
             miSettings.Font = _settingsMenuFont;
+            miSettings.Padding = new Padding(0, 3, 0, 3);
             miSettings.Click += delegate { OpenSettings(); };
             menu.Items.Add(miSettings);
 
             menu.Items.Add(new ToolStripSeparator());
 
             ToolStripMenuItem miExit = new ToolStripMenuItem("退出");
+            miExit.Padding = new Padding(0, 3, 0, 3);
             miExit.Click += delegate { RequestExitAsync(); };
             menu.Items.Add(miExit);
 
             return menu;
+        }
+
+        private void ApplyMenuTheme(bool darkMode)
+        {
+            if (_menu == null || _menu.IsDisposed)
+            {
+                return;
+            }
+            _menuRenderer.DarkMode = darkMode;
+            _menu.BackColor = darkMode ? Color.FromArgb(44, 44, 44) : Color.FromArgb(249, 249, 249);
+            _menu.ForeColor = darkMode ? Color.FromArgb(242, 242, 242) : Color.FromArgb(26, 26, 26);
+            if (_menu.IsHandleCreated)
+            {
+                NativeMethods.TrySetImmersiveDarkMode(_menu.Handle, darkMode);
+            }
+            _menu.Invalidate(true);
+        }
+
+        private void OnSystemPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
+        {
+            if (e.Category != UserPreferenceCategory.General || _disposed || _menu == null || _menu.IsDisposed)
+            {
+                return;
+            }
+            bool darkMode = StartupManager.IsSystemDarkMode();
+            if (_menu.IsHandleCreated && _menu.InvokeRequired)
+            {
+                try
+                {
+                    _menu.BeginInvoke(new Action(delegate { ApplyMenuTheme(darkMode); }));
+                }
+                catch
+                {
+                }
+            }
+            else
+            {
+                ApplyMenuTheme(darkMode);
+            }
         }
 
         private void ApplyRuntimeState(out string hotkeyError)
@@ -306,6 +474,12 @@ namespace Win11Center
                 return;
             }
             _disposed = true;
+
+            if (_subscribedThemeEvents)
+            {
+                _subscribedThemeEvents = false;
+                SystemEvents.UserPreferenceChanged -= OnSystemPreferenceChanged;
+            }
 
             SettingsForm sf = _settingsForm;
             _settingsForm = null;

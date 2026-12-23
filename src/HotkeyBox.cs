@@ -31,6 +31,10 @@ namespace Win11Center
             _darkMode = darkMode;
             BackColor = Focused ? GetFocusedBackColor() : GetNormalBackColor();
             ForeColor = _darkMode ? Color.FromArgb(240, 240, 240) : SystemColors.WindowText;
+            if (IsHandleCreated)
+            {
+                Invalidate(true);
+            }
         }
 
         private Color GetNormalBackColor()
@@ -241,6 +245,45 @@ namespace Win11Center
             if (m.Msg == 0x0007 || m.Msg == 0x0201 || m.Msg == 0x000F) // WM_SETFOCUS, WM_LBUTTONDOWN, WM_PAINT
             {
                 HideTextCaret();
+            }
+
+            if (_darkMode && (m.Msg == 0x0085 || m.Msg == 0x000F || m.Msg == 0x0007 || m.Msg == 0x0008))
+            {
+                DrawDarkBorder();
+            }
+        }
+
+        private void DrawDarkBorder()
+        {
+            if (!IsHandleCreated)
+            {
+                return;
+            }
+            IntPtr hdc = NativeMethods.GetWindowDC(Handle);
+            if (hdc == IntPtr.Zero)
+            {
+                return;
+            }
+            try
+            {
+                using (Graphics g = Graphics.FromHdc(hdc))
+                {
+                    Color border = Focused ? Color.FromArgb(76, 194, 255) : Color.FromArgb(80, 80, 80);
+                    Color inner = Focused ? GetFocusedBackColor() : GetNormalBackColor();
+                    using (Pen outerPen = new Pen(border, 1f))
+                    using (Pen innerPen = new Pen(inner, 1f))
+                    {
+                        g.DrawRectangle(outerPen, 0, 0, Math.Max(0, Width - 1), Math.Max(0, Height - 1));
+                        if (Width > 3 && Height > 3)
+                        {
+                            g.DrawRectangle(innerPen, 1, 1, Width - 3, Height - 3);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                NativeMethods.ReleaseDC(Handle, hdc);
             }
         }
 

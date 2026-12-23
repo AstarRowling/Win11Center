@@ -44,6 +44,8 @@ namespace Win11Center
         public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
         public const int DWMWA_CLOAKED = 14;
         public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+        public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        public const int DWMWCP_ROUNDSMALL = 3;
 
         // Hotkeys & Low-level Keyboard / Raw Input
         public const int WM_HOTKEY = 0x0312;
@@ -355,6 +357,12 @@ namespace Win11Center
         public static extern bool HideCaret(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        public static extern IntPtr GetWindowDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
 
@@ -366,6 +374,9 @@ namespace Win11Center
 
         [DllImport("dwmapi.dll")]
         public static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+        public static extern int SetWindowTheme(IntPtr hWnd, string pszSubAppName, string pszSubIdList);
 
         [DllImport("shcore.dll")]
         public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
@@ -471,6 +482,10 @@ namespace Win11Center
 
         public static void TrySetImmersiveDarkMode(IntPtr hWnd, bool enabled)
         {
+            if (hWnd == IntPtr.Zero)
+            {
+                return;
+            }
             try
             {
                 int value = enabled ? 1 : 0;
@@ -479,6 +494,39 @@ namespace Win11Center
             catch
             {
                 // Ignore on unsupported OS builds
+            }
+        }
+
+        public static void TrySetDarkControlTheme(IntPtr hWnd, bool darkMode)
+        {
+            if (hWnd == IntPtr.Zero)
+            {
+                return;
+            }
+            try
+            {
+                SetWindowTheme(hWnd, darkMode ? "DarkMode_Explorer" : "Explorer", null);
+            }
+            catch
+            {
+                // Ignore on unsupported OS builds
+            }
+        }
+
+        public static void TrySetRoundedSmallCorners(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero)
+            {
+                return;
+            }
+            try
+            {
+                int preference = DWMWCP_ROUNDSMALL;
+                DwmSetWindowAttribute(hWnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref preference, Marshal.SizeOf(typeof(int)));
+            }
+            catch
+            {
+                // Ignore on Windows 10 or unsupported builds
             }
         }
 

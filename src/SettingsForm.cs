@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -43,6 +44,369 @@ namespace Win11Center
             }
         }
 
+        private sealed class ThemedCheckBox : CheckBox
+        {
+            private bool _hovered;
+            private bool _pressed;
+
+            public bool DarkMode { get; set; }
+
+            protected override void OnMouseEnter(EventArgs e)
+            {
+                base.OnMouseEnter(e);
+                _hovered = true;
+                if (DarkMode) Invalidate();
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                base.OnMouseLeave(e);
+                _hovered = false;
+                _pressed = false;
+                if (DarkMode) Invalidate();
+            }
+
+            protected override void OnMouseDown(MouseEventArgs mevent)
+            {
+                base.OnMouseDown(mevent);
+                if (mevent.Button == MouseButtons.Left)
+                {
+                    _pressed = true;
+                    if (DarkMode) Invalidate();
+                }
+            }
+
+            protected override void OnMouseUp(MouseEventArgs mevent)
+            {
+                base.OnMouseUp(mevent);
+                if (_pressed)
+                {
+                    _pressed = false;
+                    if (DarkMode) Invalidate();
+                }
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                if (!DarkMode)
+                {
+                    base.OnPaint(e);
+                    return;
+                }
+
+                Graphics g = e.Graphics;
+                g.Clear(BackColor);
+                SmoothingMode prevSmooth = g.SmoothingMode;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+
+                int boxSize = Math.Max(13, (int)Math.Round(Font.Height * 0.80));
+                int boxTop = Math.Max(0, (Height - boxSize) / 2);
+                Rectangle boxRect = new Rectangle(0, boxTop, boxSize, boxSize);
+
+                bool isChecked = Checked;
+                bool isEnabled = Enabled;
+
+                Color fillColor;
+                Color borderColor;
+                if (isChecked)
+                {
+                    if (!isEnabled)
+                    {
+                        fillColor = Color.FromArgb(72, 72, 72);
+                        borderColor = Color.FromArgb(88, 88, 88);
+                    }
+                    else if (_pressed)
+                    {
+                        fillColor = Color.FromArgb(62, 166, 224);
+                        borderColor = fillColor;
+                    }
+                    else if (_hovered)
+                    {
+                        fillColor = Color.FromArgb(96, 206, 255);
+                        borderColor = fillColor;
+                    }
+                    else
+                    {
+                        fillColor = Color.FromArgb(76, 194, 255);
+                        borderColor = fillColor;
+                    }
+                }
+                else
+                {
+                    if (!isEnabled)
+                    {
+                        fillColor = Color.FromArgb(38, 38, 38);
+                        borderColor = Color.FromArgb(86, 86, 86);
+                    }
+                    else if (_pressed)
+                    {
+                        fillColor = Color.FromArgb(58, 58, 58);
+                        borderColor = Color.FromArgb(165, 165, 165);
+                    }
+                    else if (_hovered)
+                    {
+                        fillColor = Color.FromArgb(52, 52, 52);
+                        borderColor = Color.FromArgb(180, 180, 180);
+                    }
+                    else
+                    {
+                        fillColor = Color.FromArgb(40, 40, 40);
+                        borderColor = Color.FromArgb(145, 145, 145);
+                    }
+                }
+
+                using (GraphicsPath boxPath = CreateRoundedRectPath(boxRect, 3f))
+                using (SolidBrush fillBrush = new SolidBrush(fillColor))
+                using (Pen borderPen = new Pen(borderColor, 1f))
+                {
+                    g.FillPath(fillBrush, boxPath);
+                    g.DrawPath(borderPen, boxPath);
+                }
+
+                if (isChecked)
+                {
+                    Color checkColor = isEnabled ? Color.FromArgb(20, 20, 20) : Color.FromArgb(135, 135, 135);
+                    float u = boxSize / 14f;
+                    using (Pen checkPen = new Pen(checkColor, Math.Max(1.6f, 1.8f * u)))
+                    {
+                        checkPen.StartCap = LineCap.Round;
+                        checkPen.EndCap = LineCap.Round;
+                        checkPen.LineJoin = LineJoin.Round;
+                        g.DrawLines(checkPen, new PointF[]
+                        {
+                            new PointF(boxRect.Left + 3.2f * u, boxRect.Top + 7.2f * u),
+                            new PointF(boxRect.Left + 5.8f * u, boxRect.Top + 10.0f * u),
+                            new PointF(boxRect.Left + 10.8f * u, boxRect.Top + 4.2f * u)
+                        });
+                    }
+                }
+
+                g.SmoothingMode = prevSmooth;
+
+                int textLeft = boxRect.Right + Math.Max(4, (int)Math.Round(Font.Height * 0.25));
+                Rectangle textRect = new Rectangle(textLeft, 0, Math.Max(1, Width - textLeft), Height);
+                Color textColor = isEnabled ? ForeColor : Color.FromArgb(130, 130, 130);
+                TextRenderer.DrawText(
+                    g,
+                    Text,
+                    Font,
+                    textRect,
+                    textColor,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+
+                if (Focused && ShowFocusCues)
+                {
+                    Rectangle focusRect = new Rectangle(textLeft - 2, Math.Max(0, boxTop - 1), Math.Max(1, Width - textLeft + 1), Math.Min(Height, boxSize + 2));
+                    ControlPaint.DrawFocusRectangle(g, focusRect, ForeColor, BackColor);
+                }
+            }
+
+            public override Size GetPreferredSize(Size proposedSize)
+            {
+                Size s = base.GetPreferredSize(proposedSize);
+                int boxSize = Math.Max(13, (int)Math.Round(Font.Height * 0.80));
+                int gap = Math.Max(4, (int)Math.Round(Font.Height * 0.25));
+                Size textSize = TextRenderer.MeasureText(
+                    Text,
+                    Font,
+                    new Size(int.MaxValue, int.MaxValue),
+                    TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                int neededW = boxSize + gap + textSize.Width + 6;
+                int neededH = Math.Max(boxSize + 2, textSize.Height + 2);
+                return new Size(Math.Max(s.Width, neededW), Math.Max(s.Height, neededH));
+            }
+
+            private static GraphicsPath CreateRoundedRectPath(Rectangle r, float radius)
+            {
+                float d = radius * 2f;
+                GraphicsPath path = new GraphicsPath();
+                path.AddArc(r.Left, r.Top, d, d, 180, 90);
+                path.AddArc(r.Right - d, r.Top, d, d, 270, 90);
+                path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+                path.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
+                path.CloseFigure();
+                return path;
+            }
+        }
+
+        private sealed class ThemedComboBox : ComboBox
+        {
+            private bool _darkMode;
+
+            public bool DarkMode
+            {
+                get { return _darkMode; }
+                set
+                {
+                    if (_darkMode == value)
+                    {
+                        return;
+                    }
+                    _darkMode = value;
+                    DrawMode = _darkMode ? DrawMode.OwnerDrawFixed : DrawMode.Normal;
+                    FlatStyle = _darkMode ? FlatStyle.Flat : FlatStyle.Standard;
+                    if (IsHandleCreated)
+                    {
+                        Invalidate(true);
+                    }
+                }
+            }
+
+            protected override void OnDrawItem(DrawItemEventArgs e)
+            {
+                if (!_darkMode)
+                {
+                    base.OnDrawItem(e);
+                    return;
+                }
+
+                bool isEditBox = (e.State & DrawItemState.ComboBoxEdit) != 0;
+                bool isSelected = (e.State & DrawItemState.Selected) != 0 && !isEditBox;
+                Color bg = isSelected ? Color.FromArgb(66, 66, 66) : Color.FromArgb(45, 45, 45);
+                Color fg = Color.FromArgb(240, 240, 240);
+
+                using (SolidBrush bgBrush = new SolidBrush(bg))
+                {
+                    e.Graphics.FillRectangle(bgBrush, e.Bounds);
+                }
+
+                if (e.Index >= 0 && e.Index < Items.Count)
+                {
+                    string text = GetItemText(Items[e.Index]);
+                    Rectangle textRect = new Rectangle(
+                        e.Bounds.X + 4,
+                        e.Bounds.Y,
+                        Math.Max(1, e.Bounds.Width - 6),
+                        e.Bounds.Height);
+                    TextRenderer.DrawText(
+                        e.Graphics,
+                        text,
+                        Font,
+                        textRect,
+                        fg,
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+                }
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                base.WndProc(ref m);
+                if (_darkMode && (m.Msg == 0x000F || m.Msg == 0x0085 || m.Msg == 0x0007 || m.Msg == 0x0008))
+                {
+                    DrawDarkChrome();
+                }
+            }
+
+            private void DrawDarkChrome()
+            {
+                if (!IsHandleCreated)
+                {
+                    return;
+                }
+                using (Graphics g = Graphics.FromHwnd(Handle))
+                {
+                    Color bg = Color.FromArgb(45, 45, 45);
+                    Color border = Focused ? Color.FromArgb(76, 194, 255) : Color.FromArgb(80, 80, 80);
+                    Color arrowColor = Color.FromArgb(215, 215, 215);
+
+                    int btnW = SystemInformation.VerticalScrollBarWidth;
+                    Rectangle arrowBox = new Rectangle(Math.Max(1, Width - btnW - 1), 1, Math.Max(1, btnW), Math.Max(1, Height - 2));
+                    using (SolidBrush bgBrush = new SolidBrush(bg))
+                    {
+                        g.FillRectangle(bgBrush, arrowBox);
+                    }
+
+                    // Cover any light inner border left by ComboBox
+                    using (Pen innerPen = new Pen(bg, 1f))
+                    {
+                        g.DrawRectangle(innerPen, 1, 1, Math.Max(0, Width - 3), Math.Max(0, Height - 3));
+                    }
+                    using (Pen borderPen = new Pen(border, 1f))
+                    {
+                        g.DrawRectangle(borderPen, 0, 0, Math.Max(0, Width - 1), Math.Max(0, Height - 1));
+                    }
+
+                    // Draw subtle chevron arrow
+                    SmoothingMode prev = g.SmoothingMode;
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    float cx = arrowBox.Left + arrowBox.Width / 2f;
+                    float cy = arrowBox.Top + arrowBox.Height / 2f;
+                    float sz = Math.Max(3.2f, Math.Min(arrowBox.Width, arrowBox.Height) * 0.20f);
+                    using (Pen arrowPen = new Pen(arrowColor, 1.4f))
+                    {
+                        arrowPen.StartCap = LineCap.Round;
+                        arrowPen.EndCap = LineCap.Round;
+                        arrowPen.LineJoin = LineJoin.Round;
+                        g.DrawLines(arrowPen, new PointF[]
+                        {
+                            new PointF(cx - sz, cy - sz * 0.45f),
+                            new PointF(cx, cy + sz * 0.55f),
+                            new PointF(cx + sz, cy - sz * 0.45f)
+                        });
+                    }
+                    g.SmoothingMode = prev;
+                }
+            }
+        }
+
+        private sealed class ThemedTextBox : TextBox
+        {
+            public bool DarkMode { get; set; }
+
+            protected override void WndProc(ref Message m)
+            {
+                base.WndProc(ref m);
+                if (DarkMode && (m.Msg == 0x0085 || m.Msg == 0x000F || m.Msg == 0x0007 || m.Msg == 0x0008))
+                {
+                    DrawControlDarkBorder(Handle, Width, Height, Focused ? Color.FromArgb(76, 194, 255) : Color.FromArgb(80, 80, 80), BackColor);
+                }
+            }
+        }
+
+        private sealed class ThemedListBox : ListBox
+        {
+            public bool DarkMode { get; set; }
+
+            protected override void WndProc(ref Message m)
+            {
+                base.WndProc(ref m);
+                if (DarkMode && (m.Msg == 0x0085 || m.Msg == 0x000F))
+                {
+                    DrawControlDarkBorder(Handle, Width, Height, Color.FromArgb(80, 80, 80), BackColor);
+                }
+            }
+        }
+
+        private static void DrawControlDarkBorder(IntPtr hwnd, int width, int height, Color borderColor, Color innerColor)
+        {
+            if (hwnd == IntPtr.Zero || width <= 1 || height <= 1)
+            {
+                return;
+            }
+            IntPtr hdc = NativeMethods.GetWindowDC(hwnd);
+            if (hdc == IntPtr.Zero)
+            {
+                return;
+            }
+            try
+            {
+                using (Graphics g = Graphics.FromHdc(hdc))
+                using (Pen outerPen = new Pen(borderColor, 1f))
+                using (Pen innerPen = new Pen(innerColor, 1f))
+                {
+                    g.DrawRectangle(outerPen, 0, 0, width - 1, height - 1);
+                    if (width > 3 && height > 3)
+                    {
+                        g.DrawRectangle(innerPen, 1, 1, width - 3, height - 3);
+                    }
+                }
+            }
+            finally
+            {
+                NativeMethods.ReleaseDC(hwnd, hdc);
+            }
+        }
+
         private readonly AppConfig _workingConfig;
         private readonly Func<AppConfig, string> _onApplyConfig;
         private readonly Action _onSuspendHotkeys;
@@ -68,6 +432,7 @@ namespace Win11Center
         private TextBox _txtProcessName;
         private Label _lblStatus;
         private Control _hoveredDisabledControl;
+        private Form _activePicker;
 
         public SettingsForm(
             AppConfig currentConfig,
@@ -94,11 +459,13 @@ namespace Win11Center
         {
             base.OnHandleCreated(e);
             NativeMethods.TrySetImmersiveDarkMode(Handle, _isDarkMode);
+            ApplyNativeControlThemes(this, _isDarkMode);
         }
 
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            ApplyNativeControlThemes(this, _isDarkMode);
             // Do not auto-focus the hotkey input box on open so no cursor blinks unexpectedly
             ActiveControl = null;
             if (_onSuspendHotkeys != null)
@@ -186,7 +553,19 @@ namespace Win11Center
                 NativeMethods.TrySetImmersiveDarkMode(Handle, dark);
             }
             ApplyTheme(this, dark);
+            ApplyNativeControlThemes(this, dark);
             Invalidate(true);
+
+            if (_activePicker != null && !_activePicker.IsDisposed)
+            {
+                if (_activePicker.IsHandleCreated)
+                {
+                    NativeMethods.TrySetImmersiveDarkMode(_activePicker.Handle, dark);
+                }
+                ApplyTheme(_activePicker, dark);
+                ApplyNativeControlThemes(_activePicker, dark);
+                _activePicker.Invalidate(true);
+            }
         }
 
         private void InitializeComponent()
@@ -208,6 +587,9 @@ namespace Win11Center
             _toolTip.ReshowDelay = 120;
             _toolTip.AutoPopDelay = 20000;
             _toolTip.ShowAlways = true;
+            _toolTip.OwnerDraw = true;
+            _toolTip.Popup += OnToolTipPopup;
+            _toolTip.Draw += OnToolTipDraw;
 
             int pad = 16;
             int fullW = ClientSize.Width - pad * 2;
@@ -263,7 +645,7 @@ namespace Win11Center
             grpBehavior.Size = new Size(fullW, 266);
             Controls.Add(grpBehavior);
 
-            _chkAutoCenter = new CheckBox();
+            _chkAutoCenter = new ThemedCheckBox();
             _chkAutoCenter.Text = "启用自动居中";
             _chkAutoCenter.AutoSize = true;
             _chkAutoCenter.Location = new Point(14, 26);
@@ -276,7 +658,7 @@ namespace Win11Center
                 "• 若窗口打开后因加载内容而改变尺寸，会自动进行一次位置补正；\n" +
                 "• 自动保护 Win11 贴靠分屏（Snap）、最大化与全屏窗口，不会误拉偏。");
 
-            _chkAutoOnFocus = new CheckBox();
+            _chkAutoOnFocus = new ThemedCheckBox();
             _chkAutoOnFocus.Text = "切换或聚焦窗口时自动居中";
             _chkAutoOnFocus.AutoSize = true;
             _chkAutoOnFocus.Location = new Point(34, 54);
@@ -287,7 +669,7 @@ namespace Win11Center
                 "• 按住鼠标左键拖动窗口标题栏时会自动避让并取消居中，不会打断拖动；\n" +
                 "• 仅在「启用自动居中」开启时生效。");
 
-            _chkAutoDialogs = new CheckBox();
+            _chkAutoDialogs = new ThemedCheckBox();
             _chkAutoDialogs.Text = "自动居中软件弹窗对话框";
             _chkAutoDialogs.AutoSize = true;
             _chkAutoDialogs.Location = new Point(34, 82);
@@ -299,7 +681,7 @@ namespace Win11Center
                 "• 文件资源管理器的复制/移动进度窗不受此项限制，始终参与自动居中；\n" +
                 "• 仅在「启用自动居中」开启时生效。");
 
-            _chkRestoreMax = new CheckBox();
+            _chkRestoreMax = new ThemedCheckBox();
             _chkRestoreMax.Text = "最大化窗口按快捷键时先还原再居中";
             _chkRestoreMax.AutoSize = true;
             _chkRestoreMax.Location = new Point(14, 110);
@@ -311,7 +693,7 @@ namespace Win11Center
                 "• 开启：先取消最大化（还原为普通窗口大小），再立刻居中到目标显示器。\n" +
                 "注意：此项仅对手动快捷键生效，自动居中模式始终跳过最大化窗口。");
 
-            _chkVisualBias = new CheckBox();
+            _chkVisualBias = new ThemedCheckBox();
             _chkVisualBias.Text = "垂直位置略偏上（视觉重心）";
             _chkVisualBias.AutoSize = true;
             _chkVisualBias.Location = new Point(14, 138);
@@ -336,7 +718,7 @@ namespace Win11Center
             grpBehavior.Controls.Add(lblMon);
             _toolTip.SetToolTip(lblMon, monitorModeTip);
 
-            _cmbMonitorMode = new ComboBox();
+            _cmbMonitorMode = new ThemedComboBox();
             _cmbMonitorMode.DropDownStyle = ComboBoxStyle.DropDownList;
             _cmbMonitorMode.Location = new Point(124, 167);
             _cmbMonitorMode.Size = new Size(210, 25);
@@ -346,7 +728,7 @@ namespace Win11Center
             grpBehavior.Controls.Add(_cmbMonitorMode);
             _toolTip.SetToolTip(_cmbMonitorMode, monitorModeTip);
 
-            _chkStartup = new CheckBox();
+            _chkStartup = new ThemedCheckBox();
             _chkStartup.Text = "开机自动启动";
             _chkStartup.AutoSize = true;
             _chkStartup.Location = new Point(356, 170);
@@ -360,7 +742,7 @@ namespace Win11Center
 
             Label lblBuiltInBlock = new Label();
             lblBuiltInBlock.Text =
-                "已内置屏蔽：系统界面（任务栏、开始菜单、通知与托盘弹窗等）、全屏应用及自动模式分屏。\n" +
+                "已内置屏蔽：任务栏、开始菜单、通知与托盘弹窗等系统界面、全屏应用及自动分屏。\n" +
                 "提示：将鼠标悬停在任意选项或此处，可查看详细说明。";
             lblBuiltInBlock.ForeColor = Color.FromArgb(95, 95, 95);
             lblBuiltInBlock.Tag = "muted";
@@ -426,7 +808,7 @@ namespace Win11Center
             grpExclude.Size = new Size(fullW, 148);
             Controls.Add(grpExclude);
 
-            _lstExcluded = new ListBox();
+            _lstExcluded = new ThemedListBox();
             _lstExcluded.Location = new Point(14, 24);
             _lstExcluded.Size = new Size(rightBtnX - 8 - 14, 76);
             _lstExcluded.SelectionMode = SelectionMode.MultiExtended;
@@ -454,7 +836,7 @@ namespace Win11Center
             grpExclude.Controls.Add(btnRemoveExclude);
             _toolTip.SetToolTip(btnRemoveExclude, "将左侧列表中当前选中的进程移出排除名单（也可直接按 Delete 键）。");
 
-            _txtProcessName = new TextBox();
+            _txtProcessName = new ThemedTextBox();
             _txtProcessName.Location = new Point(14, 110);
             _txtProcessName.Size = new Size(rightBtnX - 8 - 14, 25);
             grpExclude.Controls.Add(_txtProcessName);
@@ -719,12 +1101,12 @@ namespace Win11Center
                 lblSearch.Location = new Point(12, 15);
                 picker.Controls.Add(lblSearch);
 
-                TextBox txtSearch = new TextBox();
+                TextBox txtSearch = new ThemedTextBox();
                 txtSearch.Location = new Point(88, 12);
                 txtSearch.Size = new Size(340, 25);
                 picker.Controls.Add(txtSearch);
 
-                ListBox lb = new ListBox();
+                ListBox lb = new ThemedListBox();
                 lb.Location = new Point(12, 44);
                 lb.Size = new Size(416, 260);
                 lb.SelectionMode = SelectionMode.MultiExtended;
@@ -770,10 +1152,14 @@ namespace Win11Center
                 picker.ResumeLayout(false);
                 picker.PerformLayout();
                 ApplyTheme(picker, _isDarkMode);
-                if (_isDarkMode)
+                picker.HandleCreated += delegate
                 {
-                    picker.HandleCreated += delegate { NativeMethods.TrySetImmersiveDarkMode(picker.Handle, true); };
-                }
+                    NativeMethods.TrySetImmersiveDarkMode(picker.Handle, _isDarkMode);
+                };
+                picker.Shown += delegate
+                {
+                    ApplyNativeControlThemes(picker, _isDarkMode);
+                };
 
                 lb.DoubleClick += delegate
                 {
@@ -784,15 +1170,23 @@ namespace Win11Center
                     }
                 };
 
-                if (picker.ShowDialog(this) == DialogResult.OK && lb.SelectedItems.Count > 0)
+                _activePicker = picker;
+                try
                 {
-                    for (int i = 0; i < lb.SelectedItems.Count; i++)
+                    if (picker.ShowDialog(this) == DialogResult.OK && lb.SelectedItems.Count > 0)
                     {
-                        string item = lb.SelectedItems[i].ToString();
-                        int sep = item.IndexOf("  (");
-                        string procName = sep > 0 ? item.Substring(0, sep) : item;
-                        AddExcludedProcessName(procName);
+                        for (int i = 0; i < lb.SelectedItems.Count; i++)
+                        {
+                            string item = lb.SelectedItems[i].ToString();
+                            int sep = item.IndexOf("  (");
+                            string procName = sep > 0 ? item.Substring(0, sep) : item;
+                            AddExcludedProcessName(procName);
+                        }
                     }
+                }
+                finally
+                {
+                    _activePicker = null;
                 }
             }
         }
@@ -890,6 +1284,87 @@ namespace Win11Center
             Close();
         }
 
+        private void OnToolTipPopup(object sender, PopupEventArgs e)
+        {
+            if (_toolTip == null || e.AssociatedControl == null)
+            {
+                return;
+            }
+            string text = _toolTip.GetToolTip(e.AssociatedControl);
+            if (string.IsNullOrEmpty(text) && _hoveredDisabledControl != null)
+            {
+                text = _toolTip.GetToolTip(_hoveredDisabledControl);
+            }
+            if (string.IsNullOrEmpty(text))
+            {
+                return;
+            }
+            Font tipFont = _formFont ?? Font;
+            Size textSize = TextRenderer.MeasureText(
+                text,
+                tipFont,
+                new Size(int.MaxValue, int.MaxValue),
+                TextFormatFlags.NoPrefix | TextFormatFlags.Left | TextFormatFlags.Top);
+            e.ToolTipSize = new Size(textSize.Width + 18, textSize.Height + 12);
+        }
+
+        private void OnToolTipDraw(object sender, DrawToolTipEventArgs e)
+        {
+            Color bg = _isDarkMode ? Color.FromArgb(43, 43, 43) : Color.FromArgb(255, 255, 255);
+            Color border = _isDarkMode ? Color.FromArgb(84, 84, 84) : Color.FromArgb(204, 204, 204);
+            Color fg = _isDarkMode ? Color.FromArgb(240, 240, 240) : Color.FromArgb(30, 30, 30);
+
+            using (SolidBrush bgBrush = new SolidBrush(bg))
+            {
+                e.Graphics.FillRectangle(bgBrush, e.Bounds);
+            }
+            Rectangle borderRect = new Rectangle(
+                e.Bounds.X,
+                e.Bounds.Y,
+                Math.Max(0, e.Bounds.Width - 1),
+                Math.Max(0, e.Bounds.Height - 1));
+            using (Pen borderPen = new Pen(border, 1f))
+            {
+                e.Graphics.DrawRectangle(borderPen, borderRect);
+            }
+
+            Font tipFont = _formFont ?? Font;
+            Rectangle textRect = new Rectangle(
+                e.Bounds.X + 9,
+                e.Bounds.Y + 6,
+                Math.Max(1, e.Bounds.Width - 18),
+                Math.Max(1, e.Bounds.Height - 12));
+            TextRenderer.DrawText(
+                e.Graphics,
+                e.ToolTipText,
+                tipFont,
+                textRect,
+                fg,
+                TextFormatFlags.NoPrefix | TextFormatFlags.Left | TextFormatFlags.Top);
+        }
+
+        private static void ApplyNativeControlThemes(Control root, bool darkMode)
+        {
+            if (root == null)
+            {
+                return;
+            }
+            foreach (Control child in root.Controls)
+            {
+                if (child is ListBox || child is TextBox)
+                {
+                    if (child.IsHandleCreated)
+                    {
+                        NativeMethods.TrySetDarkControlTheme(child.Handle, darkMode);
+                    }
+                }
+                if (child.HasChildren)
+                {
+                    ApplyNativeControlThemes(child, darkMode);
+                }
+            }
+        }
+
         private static void ApplyTheme(Control root, bool darkMode)
         {
             if (root == null)
@@ -901,6 +1376,7 @@ namespace Win11Center
             Color bgInput = darkMode ? Color.FromArgb(45, 45, 45) : SystemColors.Window;
             Color bgButton = darkMode ? Color.FromArgb(52, 52, 52) : SystemColors.Control;
             Color bgButtonHover = darkMode ? Color.FromArgb(66, 66, 66) : SystemColors.ControlLight;
+            Color bgButtonDown = darkMode ? Color.FromArgb(42, 42, 42) : SystemColors.ControlDark;
             Color borderSubtle = darkMode ? Color.FromArgb(80, 80, 80) : Color.FromArgb(190, 190, 190);
             Color fgMain = darkMode ? Color.FromArgb(240, 240, 240) : SystemColors.ControlText;
             Color fgInput = darkMode ? Color.FromArgb(240, 240, 240) : SystemColors.WindowText;
@@ -939,6 +1415,7 @@ namespace Win11Center
                         btn.FlatStyle = FlatStyle.Flat;
                         btn.FlatAppearance.BorderColor = borderSubtle;
                         btn.FlatAppearance.MouseOverBackColor = bgButtonHover;
+                        btn.FlatAppearance.MouseDownBackColor = bgButtonDown;
                         btn.BackColor = bgButton;
                     }
                     else
@@ -950,10 +1427,37 @@ namespace Win11Center
                     continue;
                 }
 
+                ThemedTextBox ttb = child as ThemedTextBox;
+                if (ttb != null)
+                {
+                    ttb.DarkMode = darkMode;
+                    ttb.BackColor = bgInput;
+                    ttb.ForeColor = fgInput;
+                    continue;
+                }
+
+                ThemedListBox tlb = child as ThemedListBox;
+                if (tlb != null)
+                {
+                    tlb.DarkMode = darkMode;
+                    tlb.BackColor = bgInput;
+                    tlb.ForeColor = fgInput;
+                    continue;
+                }
+
                 if (child is TextBox || child is ListBox)
                 {
                     child.BackColor = bgInput;
                     child.ForeColor = fgInput;
+                    continue;
+                }
+
+                ThemedComboBox tcmb = child as ThemedComboBox;
+                if (tcmb != null)
+                {
+                    tcmb.DarkMode = darkMode;
+                    tcmb.BackColor = bgInput;
+                    tcmb.ForeColor = fgInput;
                     continue;
                 }
 
@@ -963,6 +1467,15 @@ namespace Win11Center
                     cmb.FlatStyle = darkMode ? FlatStyle.Flat : FlatStyle.Standard;
                     cmb.BackColor = bgInput;
                     cmb.ForeColor = fgInput;
+                    continue;
+                }
+
+                ThemedCheckBox tcb = child as ThemedCheckBox;
+                if (tcb != null)
+                {
+                    tcb.DarkMode = darkMode;
+                    tcb.BackColor = bgMain;
+                    tcb.ForeColor = fgMain;
                     continue;
                 }
 
