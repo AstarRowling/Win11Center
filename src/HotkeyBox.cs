@@ -30,7 +30,8 @@ namespace Win11Center
         {
             _darkMode = darkMode;
             BackColor = Focused ? GetFocusedBackColor() : GetNormalBackColor();
-            ForeColor = _darkMode ? Color.FromArgb(240, 240, 240) : SystemColors.WindowText;
+            ForeColor = SystemInformation.HighContrast && Focused ? SystemColors.HighlightText :
+                _darkMode ? Color.FromArgb(240, 240, 240) : SystemColors.WindowText;
             if (IsHandleCreated)
             {
                 Invalidate(true);
@@ -44,6 +45,7 @@ namespace Win11Center
 
         private Color GetFocusedBackColor()
         {
+            if (SystemInformation.HighContrast) return SystemColors.Highlight;
             return _darkMode ? Color.FromArgb(38, 64, 88) : Color.FromArgb(232, 244, 253);
         }
 
@@ -72,7 +74,7 @@ namespace Win11Center
         protected override void OnGotFocus(EventArgs e)
         {
             base.OnGotFocus(e);
-            BackColor = GetFocusedBackColor();
+            SetDarkMode(_darkMode);
             ResetPending();
             if (_binding.IsEmpty)
             {
@@ -99,14 +101,15 @@ namespace Win11Center
         protected override void OnLostFocus(EventArgs e)
         {
             base.OnLostFocus(e);
-            BackColor = GetNormalBackColor();
+            SetDarkMode(_darkMode);
             ResetPending();
             UpdateDisplay();
         }
 
         protected override bool IsInputKey(Keys keyData)
         {
-            return true;
+            return (keyData & Keys.KeyCode) != Keys.Tab ||
+                (keyData & (Keys.Control | Keys.Alt)) != Keys.None || IsWinKeyDown();
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -127,7 +130,7 @@ namespace Win11Center
                 return true;
             }
 
-            if (keyCode == Keys.Tab && !ctrl && !shift && !win)
+            if (keyCode == Keys.Tab && !ctrl && !alt && !win)
             {
                 ResetPending();
                 return base.ProcessCmdKey(ref msg, keyData);
@@ -167,6 +170,13 @@ namespace Win11Center
             _pendingCommittedRegular = true;
             _pendingChordMods.Clear();
 
+            if (keyCode == Keys.F12)
+            {
+                Text = HotkeyBinding.ReservedF12Message;
+                return true;
+            }
+            if (!HotkeyBinding.IsRegularHotkeyKey(keyCode)) return true;
+
             if (mods == 0)
             {
                 if (HotkeyBinding.IsStandaloneHotkeyKey(keyCode))
@@ -174,7 +184,7 @@ namespace Win11Center
                     CommitBinding(new HotkeyBinding(0, keyCode));
                     return true;
                 }
-                Text = "请搭配修饰键，或单按修饰键 / F1-F24";
+                Text = "请搭配修饰键，或单按修饰键 / F1-F24（F12 除外）";
                 return true;
             }
 
@@ -218,13 +228,13 @@ namespace Win11Center
                                 {
                                     mask |= HotkeyBinding.ModifierFlagForKey(k);
                                 }
-                                if (HotkeyBinding.CountModifierBits(mask) >= 2)
+                                if (HotkeyBinding.IsModifierChord(mask, _pendingChordMods.Count))
                                 {
                                     CommitBinding(new HotkeyBinding(mask, Keys.None));
                                 }
                                 else
                                 {
-                                    UpdateDisplay();
+                                    Text = "同类左右修饰键不能同时用于修饰键组合。";
                                 }
                             }
                         }

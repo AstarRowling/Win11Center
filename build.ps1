@@ -1,7 +1,8 @@
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+$windowsDirectory = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)
+$csc = Join-Path $windowsDirectory "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 if (-not (Test-Path $csc)) {
     throw "System C# compiler not found at: $csc"
@@ -23,6 +24,8 @@ $argsList = @(
     "/out:$outExe",
     "/reference:System.dll",
     "/reference:System.Drawing.dll",
+    "/reference:System.Xml.dll",
+    "/reference:Microsoft.CSharp.dll",
     "/reference:System.Windows.Forms.dll"
 )
 if (Test-Path $icon) {

@@ -28,6 +28,8 @@ namespace Win11Center
         public const uint GA_ROOT = 2;
 
         // SetWindowPos flags
+        public const int SW_SHOWNOACTIVATE = 4;
+        public const uint SWP_ASYNCWINDOWPOS = 0x4000;
         public const uint SWP_NOSIZE = 0x0001;
         public const uint SWP_NOZORDER = 0x0004;
         public const uint SWP_NOACTIVATE = 0x0010;
@@ -74,6 +76,8 @@ namespace Win11Center
         public const uint MOD_NOREPEAT = 0x4000;
 
         // WinEventHook
+        public const uint EVENT_OBJECT_DESTROY = 0x8001;
+        public const uint EVENT_SYSTEM_MOVESIZESTART = 0x000A;
         public const uint EVENT_OBJECT_SHOW = 0x8002;
         public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
         public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
@@ -207,7 +211,18 @@ namespace Win11Center
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
+
         public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr FindWindow(string className, string caption);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp,
+            uint flags, uint timeout, out IntPtr result);
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -255,6 +270,9 @@ namespace Win11Center
 
         [DllImport("user32.dll")]
         public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentThreadId();
 
         [DllImport("user32.dll")]
         public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
@@ -432,7 +450,7 @@ namespace Win11Center
                 int size = sb.Capacity;
                 if (QueryFullProcessImageName(hProc, 0, sb, ref size) && size > 0)
                 {
-                    return Path.GetFileNameWithoutExtension(sb.ToString());
+                    return Path.GetFileName(sb.ToString());
                 }
             }
             finally

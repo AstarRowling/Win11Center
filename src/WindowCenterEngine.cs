@@ -1,5 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
+using Timer = System.Windows.Forms.Timer;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -10,6 +14,7 @@ namespace Win11Center
         public bool Succeeded;
         public bool Skipped;
         public bool AccessDenied;
+        public bool Retryable;
         public string Message;
         public int TargetX;
         public int TargetY;
@@ -43,177 +48,400 @@ namespace Win11Center
 
     internal static class WindowCenterEngine
     {
-        private const int AsyncCrossDpiDelayMs = 70;
-        private static readonly Dictionary<IntPtr, Timer> PendingDpiTimers = new Dictionary<IntPtr, Timer>();
-        private static readonly Dictionary<IntPtr, NativeMethods.POINT> LastPlacedPositions = new Dictionary<IntPtr, NativeMethods.POINT>();
 
-        public static bool TryGetLastPlacedPosition(IntPtr hwnd, out int x, out int y)
-        {
-            NativeMethods.POINT pt;
-            if (LastPlacedPositions.TryGetValue(hwnd, out pt))
-            {
-                x = pt.X;
-                y = pt.Y;
-                return true;
-            }
-            x = 0;
-            y = 0;
-            return false;
-        }
+        private const int TimeoutMs = 400;
+        private const int StableMs = 45;
+        private const int SettleMs = 180;
+        private const int MaxRequests = 12;
+        private const int MaxNativeWorkers = 4;
+        private const uint MoveFlags = NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE;
+        private static readonly Dictionary<IntPtr, MoveRequest> Requests = new Dictionary<IntPtr, MoveRequest>();
+        private static int _nativeWorkers;
+        private static long _nextSequence;
 
-        public static void ClearLastPlacedPosition(IntPtr hwnd)
+        internal struct WindowIdentity
         {
-            LastPlacedPositions.Remove(hwnd);
-        }
+            public readonly uint Pid;
+            public readonly uint Thread;
 
-        public static void PruneDeadPlacedPositions()
-        {
-            if (LastPlacedPositions.Count == 0)
+            public WindowIdentity(IntPtr hwnd)
             {
-                return;
+                uint pid;
+                Thread = NativeMethods.GetWindowThreadProcessId(hwnd, out pid);
+                Pid = pid;
             }
-            List<IntPtr> dead = null;
-            foreach (IntPtr h in LastPlacedPositions.Keys)
+
+            public bool Matches(IntPtr hwnd)
             {
-                if (!NativeMethods.IsWindow(h))
-                {
-                    if (dead == null) dead = new List<IntPtr>();
-                    dead.Add(h);
-                }
-            }
-            if (dead != null)
-            {
-                for (int i = 0; i < dead.Count; i++)
-                {
-                    LastPlacedPositions.Remove(dead[i]);
-                }
+                WindowIdentity current = new WindowIdentity(hwnd);
+                return Thread != 0 && Thread == current.Thread && Pid == current.Pid;
             }
         }
 
-        private static void RecordPlacedPosition(IntPtr hwnd, int x, int y)
+        public static bool LeftButtonDown
         {
-            if (LastPlacedPositions.Count >= 64 && !LastPlacedPositions.ContainsKey(hwnd))
-            {
-                PruneDeadPlacedPositions();
-            }
-            LastPlacedPositions[hwnd] = new NativeMethods.POINT { X = x, Y = y };
+            get { return (NativeMethods.GetAsyncKeyState((int)Keys.LButton) & 0x8000) != 0; }
         }
 
-        public static void CancelAllPendingDpiTimers()
+        public static bool SamePosition(NativeMethods.RECT a, NativeMethods.RECT b)
         {
-            foreach (KeyValuePair<IntPtr, Timer> pair in PendingDpiTimers)
-            {
-                pair.Value.Stop();
-                pair.Value.Dispose();
-            }
-            PendingDpiTimers.Clear();
-            LastPlacedPositions.Clear();
+            return Math.Abs(a.Left - b.Left) <= 1 && Math.Abs(a.Top - b.Top) <= 1;
         }
 
-        public static CenterResult CenterForegroundWindow(AppConfig config)
+        public static void Cancel(IntPtr hwnd)
         {
-            IntPtr hwnd = NativeMethods.GetForegroundWindow();
-            if (hwnd == IntPtr.Zero)
-            {
-                return CenterResult.Skip("No foreground window");
-            }
-            return CenterWindow(hwnd, config, false);
+            MoveRequest request;
+            if (Requests.TryGetValue(hwnd, out request)) request.End(null);
         }
 
-        public static CenterResult CenterWindow(IntPtr hwnd, AppConfig config, bool isAutoMode)
+        public static void CancelAutomaticRequests()
         {
-            FilterDecision decision = WindowFilter.EvaluateWindow(hwnd, config, isAutoMode);
+            foreach (MoveRequest request in new List<MoveRequest>(Requests.Values))
+                if (request.Automatic) request.End(null);
+        }
+
+        public static void CancelAllPendingRequests()
+        {
+            foreach (MoveRequest request in new List<MoveRequest>(Requests.Values)) request.End(null);
+        }
+
+        public static void RequestCenter(IntPtr hwnd, AppConfig config, bool automatic, Func<bool> stillAllowed,
+            Action<CenterResult> completed)
+        {
+            Cancel(hwnd);
+            FilterDecision decision = WindowFilter.EvaluateWindow(hwnd, config, automatic);
             if (!decision.Allowed)
             {
-                return CenterResult.Skip(decision.Reason);
+                CenterResult result = CenterResult.Skip(decision.Reason);
+                result.Retryable = decision.Retryable;
+                if (completed != null) completed(result);
+                return;
+            }
+            if (Requests.Count >= MaxRequests)
+            {
+                CenterResult result = CenterResult.Skip("Too many pending window requests");
+                result.Retryable = automatic;
+                if (completed != null) completed(result);
+                return;
             }
 
-            // Optionally restore maximized window on manual trigger
-            if (!isAutoMode && NativeMethods.IsZoomed(hwnd) && config != null && config.RestoreMaximizedOnManual)
+            MoveRequest request = new MoveRequest(hwnd, ++_nextSequence, config, automatic, stillAllowed, completed);
+            Requests.Add(hwnd, request);
+            request.Start();
+        }
+
+        // Used for settings preview and self-test, where the window belongs to this UI thread.
+        public static CenterResult CenterWindow(IntPtr hwnd, AppConfig config, bool isAutoMode)
+        {
+            Cancel(hwnd);
+            WindowIdentity identity = new WindowIdentity(hwnd);
+            if (identity.Thread != NativeMethods.GetCurrentThreadId())
+            {
+                RequestCenter(hwnd, config, isAutoMode, null, null);
+                return CenterResult.Skip("Move pending confirmation");
+            }
+            FilterDecision decision = WindowFilter.EvaluateWindow(hwnd, config, isAutoMode);
+            if (!decision.Allowed) return CenterResult.Skip(decision.Reason);
+            if (NativeMethods.IsZoomed(hwnd))
             {
                 NativeMethods.ShowWindow(hwnd, NativeMethods.SW_RESTORE);
+                if (NativeMethods.IsZoomed(hwnd)) return CenterResult.Fail("Window did not restore", false);
             }
 
-            IntPtr hSrcMonitor = NativeMethods.MonitorFromWindow(hwnd, NativeMethods.MONITOR_DEFAULTTONEAREST);
-            TargetMonitorMode monitorMode = config != null ? config.MonitorMode : TargetMonitorMode.WindowMonitor;
-            IntPtr hMonitor = ResolveTargetMonitor(hwnd, monitorMode);
-            if (hMonitor == IntPtr.Zero)
+            IntPtr monitor = ResolveTargetMonitor(hwnd, config.MonitorMode);
+            NativeMethods.RECT rect, sized, work;
+            int x, y, width, height;
+            if (!TryGetWorkArea(monitor, out work) ||
+                !TryComputeTargetForMonitor(hwnd, work, config.VisualCenterBias, out x, out y, out width, out height, out rect))
+                return CenterResult.Fail("Unable to read target work area or window geometry", false);
+
+            if (AtTarget(rect, x, y)) return CenterResult.Success(rect.Left, rect.Top, "Already centered");
+            if (!NativeMethods.SetWindowPos(hwnd, IntPtr.Zero, x, y, 0, 0, MoveFlags)) return MoveFailed();
+
+            int afterWidth, afterHeight;
+            if (!TryComputeTargetForMonitor(hwnd, work, config.VisualCenterBias, out x, out y, out afterWidth, out afterHeight, out sized))
+                return CenterResult.Fail("Unable to verify window position", false);
+            if (!AtTarget(sized, x, y) && (width != afterWidth || height != afterHeight))
             {
-                return CenterResult.Fail("Failed to resolve target monitor", false);
+                if (!NativeMethods.SetWindowPos(hwnd, IntPtr.Zero, x, y, 0, 0, MoveFlags)) return MoveFailed();
+                if (!TryComputeTargetForMonitor(hwnd, work, config.VisualCenterBias, out x, out y, out afterWidth, out afterHeight, out sized))
+                    return CenterResult.Fail("Unable to verify window correction", false);
+            }
+            return AtTarget(sized, x, y) ? CenterResult.Success(sized.Left, sized.Top, "Centered") :
+                CenterResult.Fail("Window constrained or rejected its requested position", false);
+        }
+
+        private static bool AtTarget(NativeMethods.RECT rect, int x, int y)
+        {
+            return Math.Abs(rect.Left - x) <= 1 && Math.Abs(rect.Top - y) <= 1;
+        }
+
+        private static bool TryGetWorkArea(IntPtr monitor, out NativeMethods.RECT work)
+        {
+            NativeMethods.MONITORINFO info = new NativeMethods.MONITORINFO();
+            info.cbSize = Marshal.SizeOf(typeof(NativeMethods.MONITORINFO));
+            bool ok = monitor != IntPtr.Zero && NativeMethods.GetMonitorInfo(monitor, ref info);
+            work = info.rcWork;
+            return ok;
+        }
+
+        private static CenterResult MoveFailed()
+        {
+            int error = Marshal.GetLastWin32Error();
+            return CenterResult.Fail("SetWindowPos failed with Win32 error " + error, error == 5);
+        }
+
+        private sealed class MoveRequest
+        {
+            private readonly IntPtr _hwnd;
+            private readonly long _sequence;
+            private readonly WindowIdentity _identity;
+            private readonly AppConfig _config;
+            private readonly Func<bool> _stillAllowed;
+            private readonly Timer _timer;
+            private readonly Stopwatch _clock = Stopwatch.StartNew();
+            private readonly IntPtr _monitor;
+            private readonly bool _settle;
+            private Action<CenterResult> _completed;
+            private NativeMethods.RECT _startingRect;
+            private NativeMethods.RECT _placedRect;
+            private Task<CenterResult> _probe;
+            private Task<CenterResult> _operation;
+            private volatile bool _cancelled;
+            private long _confirmedSince = -1;
+            private bool _restoring;
+            private bool _movePosted;
+            private bool _correcting;
+            private bool _settling;
+            private int _requestedX, _requestedY;
+
+            public readonly bool Automatic;
+
+            public MoveRequest(IntPtr hwnd, long sequence, AppConfig config, bool automatic, Func<bool> stillAllowed,
+                Action<CenterResult> complete)
+            {
+                _hwnd = hwnd;
+                _sequence = sequence;
+                _identity = new WindowIdentity(hwnd);
+                _config = config;
+                Automatic = automatic;
+                _stillAllowed = stillAllowed;
+                _completed = complete;
+                _monitor = ResolveTargetMonitor(hwnd, config.MonitorMode);
+                _settle = automatic || _monitor != NativeMethods.MonitorFromWindow(hwnd, NativeMethods.MONITOR_DEFAULTTONEAREST);
+                _timer = new Timer { Interval = 20 };
+                _timer.Tick += OnTick;
             }
 
-            NativeMethods.MONITORINFO mi = new NativeMethods.MONITORINFO();
-            mi.cbSize = Marshal.SizeOf(typeof(NativeMethods.MONITORINFO));
-            if (!NativeMethods.GetMonitorInfo(hMonitor, ref mi))
+            public void Start()
             {
-                return CenterResult.Fail("GetMonitorInfo failed", false);
-            }
-
-            bool visualBias = config != null && config.VisualCenterBias;
-            NativeMethods.RECT work = mi.rcWork;
-            int targetX;
-            int targetY;
-            int visualWidth;
-            int visualHeight;
-            NativeMethods.RECT winRect;
-            if (!TryComputeTargetForMonitor(hwnd, work, visualBias, out targetX, out targetY, out visualWidth, out visualHeight, out winRect))
-            {
-                return CenterResult.Fail("GetWindowRect failed", false);
-            }
-
-            // Skip redundant move if already pixel-aligned
-            if (Math.Abs(winRect.Left - targetX) <= 1 && Math.Abs(winRect.Top - targetY) <= 1)
-            {
-                RecordPlacedPosition(hwnd, winRect.Left, winRect.Top);
-                return CenterResult.Success(targetX, targetY, "Already centered");
-            }
-
-            uint flags = NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE;
-            bool ok = NativeMethods.SetWindowPos(hwnd, IntPtr.Zero, targetX, targetY, 0, 0, flags);
-            if (!ok)
-            {
-                int err = Marshal.GetLastWin32Error();
-                bool accessDenied = (err == 5); // ERROR_ACCESS_DENIED (UIPI elevated target window)
-                return CenterResult.Fail("SetWindowPos failed with Win32 error " + err, accessDenied);
-            }
-
-            RecordPlacedPosition(hwnd, targetX, targetY);
-            int latestWidth = visualWidth;
-            int latestHeight = visualHeight;
-
-            // Synchronous second-pass correction if WM_DPICHANGED resized the window immediately
-            int postTargetX;
-            int postTargetY;
-            int postWidth;
-            int postHeight;
-            NativeMethods.RECT postWinRect;
-            if (TryComputeTargetForMonitor(hwnd, work, visualBias, out postTargetX, out postTargetY, out postWidth, out postHeight, out postWinRect))
-            {
-                if (Math.Abs(postWidth - visualWidth) > 2 || Math.Abs(postHeight - visualHeight) > 2)
+                if (!NativeMethods.GetWindowRect(_hwnd, out _startingRect))
                 {
-                    targetX = postTargetX;
-                    targetY = postTargetY;
-                    latestWidth = postWidth;
-                    latestHeight = postHeight;
-                    NativeMethods.SetWindowPos(hwnd, IntPtr.Zero, targetX, targetY, 0, 0, flags);
-                    RecordPlacedPosition(hwnd, targetX, targetY);
+                    End(CenterResult.Fail("Unable to read starting position", false));
+                    return;
+                }
+
+                if (_identity.Thread != NativeMethods.GetCurrentThreadId())
+                {
+
+                    _probe = RunNative(delegate
+                    {
+                        IntPtr result;
+                        // Probe before dispatch so an already hung window is never given a move.
+                        if (_cancelled || !_identity.Matches(_hwnd) ||
+                            NativeMethods.SendMessageTimeout(_hwnd, 0, IntPtr.Zero, IntPtr.Zero,
+                                0x0002 | 0x0020, 160, out result) == IntPtr.Zero)
+                            return CenterResult.Fail("Window is not responding", false);
+                        return null;
+                    });
+                }
+                _timer.Start();
+            }
+
+            public void End(CenterResult result)
+            {
+                MoveRequest active;
+                if (!Requests.TryGetValue(_hwnd, out active) || active._sequence != _sequence) return;
+                _cancelled = true;
+                Requests.Remove(_hwnd);
+                _timer.Dispose();
+                if (result != null) Report(result);
+            }
+
+            private void Report(CenterResult result)
+            {
+                Action<CenterResult> complete = _completed;
+                _completed = null;
+                if (complete != null) complete(result);
+            }
+
+            private bool IsCurrent()
+            {
+                MoveRequest active;
+                return Requests.TryGetValue(_hwnd, out active) && active._sequence == _sequence &&
+                    _identity.Matches(_hwnd) && NativeMethods.IsWindowVisible(_hwnd) &&
+                    !NativeMethods.IsIconic(_hwnd) && (_stillAllowed == null || _stillAllowed());
+            }
+
+            private void OnTick(object sender, EventArgs e)
+            {
+                if (!IsCurrent() || ((Automatic || _settling || _correcting) && LeftButtonDown))
+                {
+                    End(CenterResult.Skip("Window request superseded or cancelled"));
+                    return;
+                }
+                if (_clock.ElapsedMilliseconds > TimeoutMs)
+                {
+                    End(CenterResult.Fail(_restoring ? "Window did not restore" :
+                        _movePosted ? "Window constrained or did not confirm its requested position" : "Window did not respond", false));
+                    return;
+                }
+
+                if (!ReadNativeResult(ref _probe) || !ReadNativeResult(ref _operation)) return;
+
+                if (_restoring && NativeMethods.IsZoomed(_hwnd)) return;
+
+                NativeMethods.RECT work, rect;
+                int x, y, width, height;
+                if (!TryGetWorkArea(_monitor, out work) ||
+                    !TryComputeTargetForMonitor(_hwnd, work, _config.VisualCenterBias, out x, out y, out width, out height, out rect))
+                {
+                    End(CenterResult.Fail("Target monitor or window geometry unavailable", false));
+                    return;
+                }
+
+                if (_settling)
+                {
+                    if (!SamePosition(rect, _placedRect)) { End(null); return; }
+                    if (_clock.ElapsedMilliseconds < SettleMs) return;
+                    if (rect.Width == _placedRect.Width && rect.Height == _placedRect.Height) { End(null); return; }
+                    _settling = false;
+                    _correcting = true;
+                    _movePosted = false;
+                    _startingRect = rect;
+                    _confirmedSince = -1;
+                    _clock.Restart();
+                }
+
+                if (!_movePosted)
+                {
+                    if (!_restoring && !SamePosition(rect, _startingRect))
+                    {
+                        End(CenterResult.Skip("Window moved before centering"));
+                        return;
+                    }
+                    FilterDecision decision = WindowFilter.EvaluateWindow(_hwnd, _config, Automatic);
+                    if (!decision.Allowed) { End(CenterResult.Skip(decision.Reason)); return; }
+                    if (NativeMethods.IsZoomed(_hwnd))
+                    {
+                        _restoring = true;
+                        Dispatch(rect, x, y, true);
+                        return;
+                    }
+                    _restoring = false;
+                    if (AtTarget(rect, x, y))
+                    {
+                        Confirm(rect, "Already centered");
+                        return;
+                    }
+                    Dispatch(rect, x, y, false);
+                    return;
+                }
+
+                if (AtTarget(rect, x, y))
+                {
+                    if (_confirmedSince < 0) _confirmedSince = _clock.ElapsedMilliseconds;
+                    if (_clock.ElapsedMilliseconds - _confirmedSince >= StableMs) Confirm(rect, "Centered");
+                    return;
+                }
+
+                _confirmedSince = -1;
+                // Correct an immediate size change only when the first requested position was reached.
+                if (!_correcting && AtTarget(rect, _requestedX, _requestedY) && (x != _requestedX || y != _requestedY))
+                {
+                    if (LeftButtonDown) { End(CenterResult.Skip("Window is being dragged")); return; }
+                    FilterDecision decision = WindowFilter.EvaluateWindow(_hwnd, _config, Automatic);
+                    if (!decision.Allowed) { End(CenterResult.Skip(decision.Reason)); return; }
+                    _correcting = true;
+                    Dispatch(rect, x, y, false);
                 }
             }
 
-            // Asynchronous follow-up for apps (Electron/WinUI/WPF) that handle WM_DPICHANGED on the next frame
-            if (Application.MessageLoop && hSrcMonitor != IntPtr.Zero && hSrcMonitor != hMonitor)
+
+            private Task<CenterResult> RunNative(Func<CenterResult> action)
             {
-                uint srcDpi;
-                uint dstDpi;
-                if (NativeMethods.TryGetMonitorDpi(hSrcMonitor, out srcDpi) &&
-                    NativeMethods.TryGetMonitorDpi(hMonitor, out dstDpi) &&
-                    srcDpi != dstDpi)
+                if (Interlocked.Increment(ref _nativeWorkers) > MaxNativeWorkers)
                 {
-                    ScheduleAsyncCrossDpiRecheck(hwnd, hMonitor, work, visualBias, latestWidth, latestHeight);
+                    Interlocked.Decrement(ref _nativeWorkers);
+                    CenterResult busy = CenterResult.Skip("Window worker limit reached");
+                    busy.Retryable = Automatic;
+                    return Task.FromResult(busy);
+                }
+                return Task.Factory.StartNew(() =>
+                {
+                    try { return action(); }
+                    finally { Interlocked.Decrement(ref _nativeWorkers); }
+                });
+            }
+
+            private bool ReadNativeResult(ref Task<CenterResult> operation)
+            {
+                if (operation == null) return true;
+                if (!operation.IsCompleted) return false;
+                CenterResult error = operation.Status == TaskStatus.RanToCompletion ? operation.Result :
+                    CenterResult.Fail("Window operation did not complete", false);
+                operation = null;
+                if (error == null) return true;
+                End(error);
+                return false;
+            }
+
+            private void Dispatch(NativeMethods.RECT expected, int x, int y, bool restore)
+            {
+                if (!restore)
+                {
+                    _requestedX = x;
+                    _requestedY = y;
+                    _movePosted = true;
+                }
+                Func<CenterResult> send = delegate
+                {
+                    NativeMethods.RECT position;
+                    if (_cancelled || !_identity.Matches(_hwnd) ||
+                        !NativeMethods.GetWindowRect(_hwnd, out position) || !SamePosition(position, expected) ||
+                        ((Automatic || _correcting) && LeftButtonDown) || _cancelled)
+                        return CenterResult.Skip("Window moved or request was cancelled");
+
+                    if (restore)
+                    {
+                        return NativeMethods.ShowWindowAsync(_hwnd, NativeMethods.SW_RESTORE) ? null :
+                            CenterResult.Fail("Unable to request window restore", Marshal.GetLastWin32Error() == 5);
+                    }
+                    return NativeMethods.SetWindowPos(_hwnd, IntPtr.Zero, x, y, 0, 0,
+                        MoveFlags | NativeMethods.SWP_ASYNCWINDOWPOS) ? null : MoveFailed();
+                };
+
+                // A background thread has no shared WinForms input queue with the target.
+                if (_identity.Thread != NativeMethods.GetCurrentThreadId()) _operation = RunNative(send);
+                else
+                {
+                    CenterResult error = send();
+                    if (error != null) End(error);
                 }
             }
 
-            return CenterResult.Success(targetX, targetY, "Centered");
+            private void Confirm(NativeMethods.RECT rect, string message)
+            {
+                CenterResult result = CenterResult.Success(rect.Left, rect.Top, message);
+                if (_settle && !_correcting)
+                {
+                    _placedRect = rect;
+                    _settling = true;
+                    _clock.Restart();
+                    Report(result);
+                }
+                else End(result);
+            }
         }
 
         private static bool TryComputeTargetForMonitor(
@@ -274,66 +502,6 @@ namespace Win11Center
             targetX = desiredVisualLeft - leftBorder;
             targetY = desiredVisualTop - topBorder;
             return true;
-        }
-
-        private static void ScheduleAsyncCrossDpiRecheck(
-            IntPtr hwnd,
-            IntPtr targetMonitor,
-            NativeMethods.RECT work,
-            bool visualBias,
-            int previousVisualWidth,
-            int previousVisualHeight)
-        {
-            Timer existing;
-            if (PendingDpiTimers.TryGetValue(hwnd, out existing))
-            {
-                PendingDpiTimers.Remove(hwnd);
-                existing.Stop();
-                existing.Dispose();
-            }
-
-            Timer t = new Timer();
-            t.Interval = AsyncCrossDpiDelayMs;
-            t.Tick += delegate
-            {
-                t.Stop();
-                t.Dispose();
-                PendingDpiTimers.Remove(hwnd);
-
-                if (!NativeMethods.IsWindow(hwnd) ||
-                    !NativeMethods.IsWindowVisible(hwnd) ||
-                    NativeMethods.IsIconic(hwnd) ||
-                    NativeMethods.IsZoomed(hwnd))
-                {
-                    return;
-                }
-
-                if (NativeMethods.MonitorFromWindow(hwnd, NativeMethods.MONITOR_DEFAULTTONEAREST) != targetMonitor)
-                {
-                    return;
-                }
-
-                int tx;
-                int ty;
-                int curW;
-                int curH;
-                NativeMethods.RECT curWinRect;
-                if (!TryComputeTargetForMonitor(hwnd, work, visualBias, out tx, out ty, out curW, out curH, out curWinRect))
-                {
-                    return;
-                }
-
-                if (Math.Abs(curW - previousVisualWidth) > 2 || Math.Abs(curH - previousVisualHeight) > 2)
-                {
-                    uint flags = NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE;
-                    if (NativeMethods.SetWindowPos(hwnd, IntPtr.Zero, tx, ty, 0, 0, flags))
-                    {
-                        RecordPlacedPosition(hwnd, tx, ty);
-                    }
-                }
-            };
-            PendingDpiTimers[hwnd] = t;
-            t.Start();
         }
 
         private static IntPtr ResolveTargetMonitor(IntPtr hwnd, TargetMonitorMode mode)

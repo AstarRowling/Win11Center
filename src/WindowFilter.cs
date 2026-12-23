@@ -7,6 +7,7 @@ namespace Win11Center
     {
         public bool Allowed;
         public string Reason;
+        public bool Retryable;
 
         public static FilterDecision Allow()
         {
@@ -16,11 +17,12 @@ namespace Win11Center
             return d;
         }
 
-        public static FilterDecision Deny(string reason)
+        public static FilterDecision Deny(string reason, bool retryable = false)
         {
             FilterDecision d = new FilterDecision();
             d.Allowed = false;
             d.Reason = reason;
+            d.Retryable = retryable;
             return d;
         }
     }
@@ -30,30 +32,30 @@ namespace Win11Center
         // System shell processes whose windows should never be centered
         private static readonly HashSet<string> BlockedProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "SearchHost",
-            "SearchApp",
-            "SearchUI",
-            "StartMenuExperienceHost",
-            "ShellExperienceHost",
-            "ShellHost",
-            "Widgets",
-            "WidgetService",
-            "TextInputHost",
-            "WindowsInputExperience",
-            "ctfmon",
-            "TabTip",
-            "ScreenClippingHost",
-            "LockApp",
-            "PeopleExperienceHost",
-            "SystemSettingsBroker",
-            "CrossDeviceResume",
+            "SearchHost.exe",
+            "SearchApp.exe",
+            "SearchUI.exe",
+            "StartMenuExperienceHost.exe",
+            "ShellExperienceHost.exe",
+            "ShellHost.exe",
+            "Widgets.exe",
+            "WidgetService.exe",
+            "TextInputHost.exe",
+            "WindowsInputExperience.exe",
+            "ctfmon.exe",
+            "TabTip.exe",
+            "ScreenClippingHost.exe",
+            "LockApp.exe",
+            "PeopleExperienceHost.exe",
+            "SystemSettingsBroker.exe",
+            "CrossDeviceResume.exe",
             // Quick launchers & floating command palettes with their own positioning
-            "PowerToys.PowerLauncher",
-            "PowerToys.CommandPalette",
-            "Flow.Launcher",
-            "uTools",
-            "Listary",
-            "Wox"
+            "PowerToys.PowerLauncher.exe",
+            "PowerToys.CommandPalette.exe",
+            "Flow.Launcher.exe",
+            "uTools.exe",
+            "Listary.exe",
+            "Wox.exe"
         };
 
         // Window class names belonging to Windows 10/11 shell, taskbar, tray overflow, popups, IME, tooltips
@@ -95,7 +97,7 @@ namespace Win11Center
         // Pure name/class check (exposed for unit testing & fast filtering)
         public static FilterDecision EvaluateIdentity(string processName, string className, bool isAutoMode, List<string> userExcludedProcesses)
         {
-            string proc = AppConfig.NormalizeProcessName(processName);
+            string proc = processName ?? string.Empty;
             string cls = className != null ? className.Trim() : string.Empty;
 
             if (cls.Length > 0)
@@ -114,30 +116,29 @@ namespace Win11Center
                 }
             }
 
-            if (proc.Length > 0)
+            if (proc.Length == 0) return FilterDecision.Deny("Unknown process identity", isAutoMode);
+
+            if (BlockedProcesses.Contains(proc))
             {
-                if (BlockedProcesses.Contains(proc))
-                {
-                    return FilterDecision.Deny("Blocked system shell process: " + proc);
-                }
+                return FilterDecision.Deny("Blocked system shell process: " + proc);
+            }
 
-                // Explorer.exe owns both File Explorer (CabinetWClass) and taskbar/tray/desktop components.
-                // Use a strict allowlist for explorer.exe so tray overflow / taskbar popups can never leak through.
-                if (string.Equals(proc, "explorer", StringComparison.OrdinalIgnoreCase))
+            // Explorer.exe owns both File Explorer (CabinetWClass) and taskbar/tray/desktop components.
+            // Use a strict allowlist for explorer.exe so tray overflow / taskbar popups can never leak through.
+            if (string.Equals(proc, "explorer.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                bool isFileExplorer = string.Equals(cls, "CabinetWClass", StringComparison.OrdinalIgnoreCase);
+                bool isOperationStatus = string.Equals(cls, "OperationStatusWindow", StringComparison.OrdinalIgnoreCase);
+                bool isStandardExplorerDialog = !isAutoMode && string.Equals(cls, "#32770", StringComparison.OrdinalIgnoreCase);
+                if (!isFileExplorer && !isOperationStatus && !isStandardExplorerDialog)
                 {
-                    bool isFileExplorer = string.Equals(cls, "CabinetWClass", StringComparison.OrdinalIgnoreCase);
-                    bool isOperationStatus = string.Equals(cls, "OperationStatusWindow", StringComparison.OrdinalIgnoreCase);
-                    bool isStandardExplorerDialog = !isAutoMode && string.Equals(cls, "#32770", StringComparison.OrdinalIgnoreCase);
-                    if (!isFileExplorer && !isOperationStatus && !isStandardExplorerDialog)
-                    {
-                        return FilterDecision.Deny("Blocked non-FileExplorer shell window from explorer.exe (" + cls + ")");
-                    }
+                    return FilterDecision.Deny("Blocked non-FileExplorer shell window from explorer.exe (" + cls + ")");
                 }
+            }
 
-                if (userExcludedProcesses != null && AppConfig.ContainsIgnoreCase(userExcludedProcesses, proc))
-                {
-                    return FilterDecision.Deny("Excluded by user rule: " + proc);
-                }
+            if (userExcludedProcesses != null && AppConfig.ContainsIgnoreCase(userExcludedProcesses, proc))
+            {
+                return FilterDecision.Deny("Excluded by user rule: " + proc);
             }
 
             return FilterDecision.Allow();
@@ -254,13 +255,13 @@ namespace Win11Center
             {
                 if (!NativeMethods.GetWindowRect(hwnd, out bounds))
                 {
-                    return FilterDecision.Deny("Failed to query window rect");
+                    return FilterDecision.Deny("Failed to query window rect", isAutoMode);
                 }
             }
 
             if (bounds.Width < 120 || bounds.Height < 80)
             {
-                return FilterDecision.Deny("Window too small (" + bounds.Width + "x" + bounds.Height + ")");
+                return FilterDecision.Deny("Window too small (" + bounds.Width + "x" + bounds.Height + ")", isAutoMode);
             }
 
             // Fullscreen check (games / borderless fullscreen videos)
@@ -293,7 +294,33 @@ namespace Win11Center
                 return false;
             }
 
-            return IsSnappedToWorkArea(visualBounds, mi.rcWork);
+            if (IsSnappedToWorkArea(visualBounds, mi.rcWork)) return true;
+
+            // Nonstandard splits need a complementary visible neighbor. Geometry alone
+            // cannot distinguish an isolated ordinary full-height window from a snapped one.
+            const int edgeTolerance = 12;
+            bool possibleColumn = Math.Abs(visualBounds.Top - mi.rcWork.Top) <= edgeTolerance &&
+                Math.Abs(visualBounds.Bottom - mi.rcWork.Bottom) <= edgeTolerance;
+            bool possibleRow = Math.Abs(visualBounds.Left - mi.rcWork.Left) <= edgeTolerance &&
+                Math.Abs(visualBounds.Right - mi.rcWork.Right) <= edgeTolerance;
+            if (!possibleColumn && !possibleRow) return false;
+            bool adjacent = false;
+            NativeMethods.EnumWindows(delegate(IntPtr other, IntPtr data)
+            {
+                NativeMethods.RECT bounds;
+                if (other != hwnd && NativeMethods.IsWindowVisible(other) && !NativeMethods.IsIconic(other) &&
+                    !NativeMethods.IsZoomed(other) && !NativeMethods.IsWindowCloaked(other) &&
+                    NativeMethods.GetWindow(other, NativeMethods.GW_OWNER) == IntPtr.Zero &&
+                    NativeMethods.MonitorFromWindow(other, NativeMethods.MONITOR_DEFAULTTONEAREST) == hMon &&
+                    NativeMethods.TryGetExtendedFrameBounds(other, out bounds) &&
+                    IsAdjacentSplit(visualBounds, bounds, mi.rcWork))
+                {
+                    adjacent = true;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            return adjacent;
         }
 
         public static bool IsSnappedToWorkArea(NativeMethods.RECT visualBounds, NativeMethods.RECT work)
@@ -312,7 +339,7 @@ namespace Win11Center
             bool nearBottom = Math.Abs(visualBounds.Bottom - work.Bottom) <= edgeTol;
 
             // Vertical split / docked column (e.g. Left/Right half, 1/3, 2/3)
-            if (nearTop && nearBottom && (nearLeft || nearRight) && visualBounds.Width < work.Width - sizeTol)
+            if (nearTop && nearBottom && (nearLeft || nearRight) && IsNearSnapWidthFraction(visualBounds.Width, work.Width, sizeTol))
             {
                 return true;
             }
@@ -332,6 +359,23 @@ namespace Win11Center
             }
 
             return false;
+        }
+
+
+        internal static bool IsAdjacentSplit(NativeMethods.RECT a, NativeMethods.RECT b, NativeMethods.RECT work)
+        {
+            const int tolerance = 12;
+            bool columns = Math.Abs(a.Top - work.Top) <= tolerance && Math.Abs(a.Bottom - work.Bottom) <= tolerance &&
+                Math.Abs(b.Top - work.Top) <= tolerance && Math.Abs(b.Bottom - work.Bottom) <= tolerance &&
+                a.Width >= 120 && b.Width >= 120 &&
+                (Math.Abs(a.Right - b.Left) <= tolerance || Math.Abs(b.Right - a.Left) <= tolerance);
+            bool rows = Math.Abs(a.Left - work.Left) <= tolerance && Math.Abs(a.Right - work.Right) <= tolerance &&
+                Math.Abs(b.Left - work.Left) <= tolerance && Math.Abs(b.Right - work.Right) <= tolerance &&
+                a.Height >= 80 && b.Height >= 80 &&
+                Math.Abs(Math.Min(a.Top, b.Top) - work.Top) <= tolerance &&
+                Math.Abs(Math.Max(a.Bottom, b.Bottom) - work.Bottom) <= tolerance &&
+                (Math.Abs(a.Bottom - b.Top) <= tolerance || Math.Abs(b.Bottom - a.Top) <= tolerance);
+            return columns || rows;
         }
 
         private static bool IsNearHalf(int actual, int total, int tol)
@@ -374,7 +418,8 @@ namespace Win11Center
             }
 
             // Fullscreen apps usually have no caption or are not just maximized standard windows
-            return !NativeMethods.IsZoomed(hwnd) || (style & NativeMethods.WS_CAPTION) == 0;
+            return (style & NativeMethods.WS_CAPTION) != NativeMethods.WS_CAPTION &&
+                (style & NativeMethods.WS_THICKFRAME) == 0;
         }
     }
 }

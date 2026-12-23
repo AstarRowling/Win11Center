@@ -1,4 +1,7 @@
 using System;
+using System.Threading.Tasks;
+using System.Threading;
+using Timer = System.Windows.Forms.Timer;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
@@ -123,28 +126,34 @@ namespace Win11Center
         private Icon _iconPaused;
         private Font _settingsMenuFont;
         private Timer _uacNoticeTimer;
+        private Timer _settingsRequestTimer;
+        private Task<string> _startupSync;
+        private bool _committing;
         private SettingsForm _settingsForm;
         private bool _subscribedThemeEvents;
         private bool _disposed;
 
-        public TrayAppContext(uint showSettingsMsgId, bool openSettingsOnStart, bool uacDeclinedOnLaunch)
+        public TrayAppContext(EventWaitHandle settingsRequest, uint showMessage, string userSuffix, bool openSettingsOnStart, bool uacDeclinedOnLaunch)
         {
             _config = AppConfig.Load();
-            StartupManager.SyncStartupPathIfNeeded();
+
 
             _iconActive = IconFactory.CreateTrayIcon(true);
             _iconPaused = IconFactory.CreateTrayIcon(false);
 
-            _hotkeyManager = new HotkeyManager(showSettingsMsgId);
+            _hotkeyManager = new HotkeyManager(showMessage, userSuffix);
+            _hotkeyManager.ShowSettingsRequested += delegate { settingsRequest.Set(); };
             _hotkeyManager.CenterHotkeyPressed += OnCenterHotkeyPressed;
-            _hotkeyManager.ShowSettingsRequested += OpenSettings;
+            _hotkeyManager.BindingStatusChanged += OnBindingStatusChanged;
 
             _autoWatcher = new AutoCenterWatcher(delegate { return _config; });
+            _autoWatcher.CapabilityChanged += delegate { if (!_disposed) UpdateTrayVisuals(); };
 
             _menuRenderer = new ThemedMenuRenderer(StartupManager.IsSystemDarkMode());
             _menu = BuildContextMenu();
             ApplyMenuTheme(StartupManager.IsSystemDarkMode());
             SystemEvents.UserPreferenceChanged += OnSystemPreferenceChanged;
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
             _subscribedThemeEvents = true;
 
             _trayIcon = new NotifyIcon();
@@ -165,8 +174,26 @@ namespace Win11Center
                     " | 自动居中：" + (_config.AutoCenterEnabled ? "已开启" : "已暂停") + "（双击托盘图标可设置）";
                 _trayIcon.ShowBalloonTip(3500, "Win11Center 已启动", tip, ToolTipIcon.Info);
                 _config.ShowFirstRunBalloon = false;
-                try { _config.Save(); } catch { }
+                if (_config.ReadError == null)
+                {
+                    try { AppConfig.MarkFirstRunSeen(); }
+                    catch (Exception ex) { ShowWarning("无法保存启动提示状态：" + ex.Message); }
+                }
             }
+
+            if (_config.ReadError != null)
+                ShowWarning("配置读取失败，保存前将重新读取：" + _config.ReadError);
+            else if (!string.IsNullOrEmpty(_config.LoadWarning))
+                ShowWarning(_config.LoadWarning);
+
+            _settingsRequestTimer = new Timer { Interval = 150 };
+            _settingsRequestTimer.Tick += delegate
+            {
+                if (settingsRequest.WaitOne(0)) OpenSettings();
+            };
+            _settingsRequestTimer.Start();
+            // Start once the message loop is running so async completion returns to the UI thread.
+            BeginStartupSync();
 
             if (openSettingsOnStart)
             {
@@ -228,9 +255,13 @@ namespace Win11Center
             {
                 return;
             }
+            bool highContrast = SystemInformation.HighContrast;
+            darkMode = darkMode && !highContrast;
+            if (highContrast) _menu.RenderMode = ToolStripRenderMode.System;
+            else _menu.Renderer = _menuRenderer;
             _menuRenderer.DarkMode = darkMode;
-            _menu.BackColor = darkMode ? Color.FromArgb(44, 44, 44) : Color.FromArgb(249, 249, 249);
-            _menu.ForeColor = darkMode ? Color.FromArgb(242, 242, 242) : Color.FromArgb(26, 26, 26);
+            _menu.BackColor = highContrast ? SystemColors.Menu : darkMode ? Color.FromArgb(44, 44, 44) : Color.FromArgb(249, 249, 249);
+            _menu.ForeColor = highContrast ? SystemColors.MenuText : darkMode ? Color.FromArgb(242, 242, 242) : Color.FromArgb(26, 26, 26);
             if (_menu.IsHandleCreated)
             {
                 NativeMethods.TrySetImmersiveDarkMode(_menu.Handle, darkMode);
@@ -240,7 +271,7 @@ namespace Win11Center
 
         private void OnSystemPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
         {
-            if (e.Category != UserPreferenceCategory.General || _disposed || _menu == null || _menu.IsDisposed)
+            if (_disposed || _menu == null || _menu.IsDisposed)
             {
                 return;
             }
@@ -261,6 +292,22 @@ namespace Win11Center
             }
         }
 
+
+        private void OnDisplaySettingsChanged(object sender, EventArgs e)
+        {
+            if (_disposed || !_menu.IsHandleCreated) return;
+            try
+            {
+                _menu.BeginInvoke(new Action(delegate
+                {
+                    if (_disposed) return;
+                    _autoWatcher.InvalidatePolicy();
+                    WindowCenterEngine.CancelAllPendingRequests();
+                }));
+            }
+            catch (InvalidOperationException) { }
+        }
+
         private void ApplyRuntimeState(out string hotkeyError)
         {
             _hotkeyManager.ApplyBinding(_config.CenterHotkey, out hotkeyError);
@@ -277,11 +324,18 @@ namespace Win11Center
 
         private void UpdateTrayVisuals()
         {
-            _trayIcon.Icon = _config.AutoCenterEnabled ? _iconActive : _iconPaused;
+            bool listening = _config.AutoCenterEnabled && (_autoWatcher.WatchesShow || _autoWatcher.WatchesFocus);
+            _trayIcon.Icon = listening ? _iconActive : _iconPaused;
             _miToggleAuto.Checked = _config.AutoCenterEnabled;
 
-            string status = _config.AutoCenterEnabled ? "自动居中: 开" : "自动居中: 关";
-            string tooltip = "Win11Center | " + status + "\n快捷键: " + _config.CenterHotkey.ToDisplayString();
+            string status = !_config.AutoCenterEnabled ? "自动居中：关" :
+                !_autoWatcher.WatchesLifetime ? "自动居中：等待窗口跟踪" :
+                _autoWatcher.WatchesShow && _autoWatcher.WatchesFocus ? "自动居中：首次和聚焦" :
+                _autoWatcher.WatchesFocus ? "自动居中：仅聚焦" :
+                _autoWatcher.WatchesShow ? (_config.AutoCenterOnFocus ? "自动居中：仅首次" : "自动居中：首次") : "自动居中：监听不可用";
+            string binding = _config.CenterHotkey.IsEmpty ? "未绑定" :
+                (_settingsForm != null ? "设置期间暂停" : (_hotkeyManager.IsActive ? _config.CenterHotkey.ToDisplayString() : "不可用"));
+            string tooltip = "Win11Center | " + status + "\n快捷键: " + binding;
             // NotifyIcon.Text max length is 63 chars in WinForms
             if (tooltip.Length > 63)
             {
@@ -292,7 +346,16 @@ namespace Win11Center
 
         private void OnCenterHotkeyPressed()
         {
-            WindowCenterEngine.CenterForegroundWindow(_config);
+
+            IntPtr hwnd = NativeMethods.GetForegroundWindow();
+            if (hwnd == IntPtr.Zero) return;
+            _autoWatcher.CancelWindow(hwnd, true);
+            WindowCenterEngine.RequestCenter(hwnd, _config, false, null, result =>
+            {
+                if (result.AccessDenied) ShowWarning("无法移动该权限级别的窗口。");
+                else if (result.Message == "Unknown process identity") ShowWarning("无法确认窗口所属进程，已跳过。");
+                else if (!result.Succeeded && !result.Skipped) ShowWarning("窗口居中未完成：" + result.Message);
+            });
         }
 
         private void ScheduleFirstUacDeclinedNotice()
@@ -331,32 +394,89 @@ namespace Win11Center
             _uacNoticeTimer.Start();
         }
 
+
+        private void BeginStartupSync()
+        {
+            // BeginInvoke requires a handle even before the menu is first opened.
+            if (_menu.Handle == IntPtr.Zero) return;
+            _menu.BeginInvoke(new Action(async delegate
+            {
+                if (_disposed) return;
+                _startupSync = Task.Factory.StartNew<string>(StartupManager.SyncStartupPathIfNeeded);
+                try
+                {
+                    string warning = await _startupSync;
+                    if (!string.IsNullOrEmpty(warning)) ShowWarning(warning);
+                }
+                catch (Exception ex) { ShowWarning(ex.Message); }
+            }));
+        }
+
+        private void ShowWarning(string message)
+        {
+            if (!_disposed) _trayIcon.ShowBalloonTip(4500, "Win11Center", message, ToolTipIcon.Warning);
+        }
+
+        private void OnBindingStatusChanged(string message)
+        {
+            if (_disposed) return;
+            UpdateTrayVisuals();
+            if (message.Length > 0) ShowWarning(message);
+        }
+
+        private AppConfig ReadConfigForCommit()
+        {
+            AppConfig config = _config.ReadError == null ? _config : AppConfig.Load();
+            if (config.ReadError != null) throw new InvalidOperationException("配置仍无法读取：" + config.ReadError);
+            return config;
+        }
+
+        private void UpdateAutoWatcher(AppConfig previous)
+        {
+            if (SettingsForm.HasConfigChanges(previous, _config)) _autoWatcher.InvalidatePolicy();
+            if (_config.AutoCenterEnabled) _autoWatcher.Start();
+            else _autoWatcher.Stop();
+        }
+
         private void OnToggleAutoCenter()
         {
-            _config.AutoCenterEnabled = !_config.AutoCenterEnabled;
-            if (_config.AutoCenterEnabled)
-            {
-                _autoWatcher.Start();
-            }
-            else
-            {
-                _autoWatcher.Stop();
-            }
-
+            if (_committing || (_settingsForm != null && _settingsForm.Busy)) return;
             try
             {
-                _config.Save();
+                AppConfig next = ReadConfigForCommit().Clone();
+                next.AutoCenterEnabled = !next.AutoCenterEnabled;
+                CommitConfig(next);
+                if (_settingsForm == null && !_hotkeyManager.IsActive && !_config.CenterHotkey.IsEmpty)
+                    ResumeHotkeys();
             }
-            catch
+            catch (Exception ex)
             {
+                ShowWarning("保存自动居中状态失败：" + ex.Message);
+                return;
             }
 
+            _trayIcon.ShowBalloonTip(2000, "Win11Center",
+                _config.AutoCenterEnabled ? "已开启自动居中" : "已暂停自动居中（仍可使用快捷键手动居中）", ToolTipIcon.Info);
+        }
+
+        private void CommitConfig(AppConfig next)
+        {
+            next.Save();
+            AppConfig previous = _config;
+            if (_config.ReadError != null) _hotkeyManager.UnregisterAll();
+            _config = next;
+            UpdateAutoWatcher(previous);
             UpdateTrayVisuals();
-            _trayIcon.ShowBalloonTip(
-                2000,
-                "Win11Center",
-                _config.AutoCenterEnabled ? "已开启自动居中" : "已暂停自动居中（仍可使用快捷键手动居中）",
-                ToolTipIcon.Info);
+        }
+
+        private void ResumeHotkeys()
+        {
+            if (_disposed) return;
+            string error;
+            if (!_hotkeyManager.IsActive && !_hotkeyManager.ApplyBinding(_config.CenterHotkey, out error))
+                ShowWarning("恢复快捷键失败：" + error);
+            _hotkeyManager.PauseDispatch(false);
+            UpdateTrayVisuals();
         }
 
         private void OpenSettings()
@@ -368,76 +488,75 @@ namespace Win11Center
                 return;
             }
 
-            _settingsForm = new SettingsForm(
-                _config,
-                OnApplyConfigFromSettings,
-                delegate { _hotkeyManager.UnregisterAll(); },
-                delegate
-                {
-                    string ignored;
-                    _hotkeyManager.ApplyBinding(_config.CenterHotkey, out ignored);
-                },
-                delegate { RequestExitAsync(); });
-
-            _settingsForm.FormClosed += delegate
+            _hotkeyManager.PauseDispatch(true);
+            _hotkeyManager.UnregisterAll();
+            _settingsForm = new SettingsForm(_config, OnApplyConfigFromSettings, RequestExitAsync, _hotkeyManager.UnregisterAll);
+            SettingsForm form = _settingsForm;
+            form.FormClosed += delegate
             {
-                SettingsForm closedForm = _settingsForm;
                 _settingsForm = null;
-                if (closedForm != null)
-                {
-                    Icon formIcon = closedForm.Icon;
-                    if (!closedForm.IsDisposed)
-                    {
-                        closedForm.Dispose();
-                    }
-                    if (formIcon != null)
-                    {
-                        formIcon.Dispose();
-                    }
-                }
+                if (!form.SkipHotkeyResume) ResumeHotkeys();
+                Icon icon = form.Icon;
+                if (icon != null) icon.Dispose();
             };
-            _settingsForm.Show();
-            _settingsForm.Activate();
+            UpdateTrayVisuals();
+            form.Show();
+            form.Activate();
         }
 
-        private string OnApplyConfigFromSettings(AppConfig newConfig)
+        private async Task<string> OnApplyConfigFromSettings(AppConfig draft, bool? startup, StartupManager.StartupState expected)
         {
-            string hkError;
-            bool ok = _hotkeyManager.ApplyBinding(newConfig.CenterHotkey, out hkError);
-            if (!ok)
-            {
-                // Restore previous binding so user is not left without hotkeys
-                string ignored;
-                _hotkeyManager.ApplyBinding(_config.CenterHotkey, out ignored);
-                return hkError;
-            }
-
-            _config = newConfig.Clone();
-            if (_config.AutoCenterEnabled)
-            {
-                _autoWatcher.Start();
-            }
-            else
-            {
-                _autoWatcher.Stop();
-            }
-
+            _committing = true;
+            Func<string> rollbackStartup = null;
+            bool committed = false;
             try
             {
-                _config.Save();
-            }
-            catch (Exception ex)
-            {
-                return "配置已生效，但写入配置失败：" + ex.Message;
-            }
+                AppConfig live = ReadConfigForCommit();
+                AppConfig next = _settingsForm.MergeDraft(draft, live);
+                string error;
+                if ((!_hotkeyManager.IsActive || !next.CenterHotkey.EqualsBinding(_config.CenterHotkey)) &&
+                    !_hotkeyManager.ApplyBinding(next.CenterHotkey, out error))
+                    return error;
 
-            UpdateTrayVisuals();
-            return string.Empty;
+                if (startup.HasValue)
+                {
+                    if (_startupSync != null) await _startupSync;
+                    string startupError = await Task.Factory.StartNew(delegate
+                    {
+                        return StartupManager.ApplyStartupChange(startup.Value, expected, out rollbackStartup);
+                    });
+                    if (startupError.Length > 0) return startupError;
+                }
+
+                string configError = null;
+                try
+                {
+                    if (SettingsForm.HasConfigChanges(next, live)) next.Save();
+                }
+                catch (Exception ex) { configError = ex.Message; }
+                if (configError != null)
+                {
+                    string recovery = rollbackStartup == null ? "" : await Task.Factory.StartNew(rollbackStartup);
+                    return "保存配置失败：" + configError + recovery;
+                }
+                committed = true;
+                _config = next;
+                UpdateAutoWatcher(live);
+                UpdateTrayVisuals();
+                return "";
+            }
+            finally
+            {
+                // Leave both old and proposed bindings free for further recording.
+                if (!committed) _hotkeyManager.UnregisterAll();
+                _committing = false;
+                if (!_disposed) UpdateTrayVisuals();
+            }
         }
 
         private void RequestExitAsync()
         {
-            if (_disposed)
+            if (_disposed || _committing || (_settingsForm != null && _settingsForm.Busy))
             {
                 return;
             }
@@ -479,6 +598,7 @@ namespace Win11Center
             {
                 _subscribedThemeEvents = false;
                 SystemEvents.UserPreferenceChanged -= OnSystemPreferenceChanged;
+                SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
             }
 
             SettingsForm sf = _settingsForm;
@@ -498,7 +618,8 @@ namespace Win11Center
                 _uacNoticeTimer.Dispose();
                 _uacNoticeTimer = null;
             }
-            WindowCenterEngine.CancelAllPendingDpiTimers();
+            if (_settingsRequestTimer != null) _settingsRequestTimer.Dispose();
+            WindowCenterEngine.CancelAllPendingRequests();
 
             if (_autoWatcher != null)
             {

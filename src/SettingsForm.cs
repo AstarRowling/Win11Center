@@ -1,4 +1,6 @@
 using System;
+using System.Linq;
+using System.Threading.Tasks;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -408,10 +410,18 @@ namespace Win11Center
         }
 
         private readonly AppConfig _workingConfig;
-        private readonly Func<AppConfig, string> _onApplyConfig;
-        private readonly Action _onSuspendHotkeys;
-        private readonly Action _onResumeHotkeys;
+        private AppConfig _initialConfig;
+        private readonly Func<AppConfig, bool?, StartupManager.StartupState, Task<string>> _onApplyConfig;
+        private StartupManager.StartupState _startupState;
+        private bool _busy;
+        public bool Busy { get { return _busy; } }
+        private Panel _settingsContent;
+        private Panel _settingsFooter;
+        private bool _fittingWorkArea;
+        private bool _inMoveLoop;
+        private string _fittedDisplay;
         private readonly Action _onCleanAndExit;
+        private readonly Action _releaseValidatedHotkey;
         private bool _isDarkMode;
         private bool _suppressResumeOnClose;
         private bool _subscribedThemeEvents;
@@ -431,22 +441,21 @@ namespace Win11Center
         private ListBox _lstExcluded;
         private TextBox _txtProcessName;
         private Label _lblStatus;
+        private string _accountStatus;
         private Control _hoveredDisabledControl;
         private Form _activePicker;
 
         public SettingsForm(
             AppConfig currentConfig,
-            Func<AppConfig, string> onApplyConfig,
-            Action onSuspendHotkeys,
-            Action onResumeHotkeys,
-            Action onCleanAndExit)
+            Func<AppConfig, bool?, StartupManager.StartupState, Task<string>> onApplyConfig,
+            Action onCleanAndExit, Action releaseValidatedHotkey)
         {
+            _initialConfig = currentConfig.Clone();
             _workingConfig = currentConfig.Clone();
             _onApplyConfig = onApplyConfig;
-            _onSuspendHotkeys = onSuspendHotkeys;
-            _onResumeHotkeys = onResumeHotkeys;
             _onCleanAndExit = onCleanAndExit;
-            _isDarkMode = StartupManager.IsWindowsDarkMode();
+            _releaseValidatedHotkey = releaseValidatedHotkey;
+            _isDarkMode = !SystemInformation.HighContrast && StartupManager.IsWindowsDarkMode();
 
             InitializeComponent();
             ApplyTheme(this, _isDarkMode);
@@ -462,25 +471,82 @@ namespace Win11Center
             ApplyNativeControlThemes(this, _isDarkMode);
         }
 
-        protected override void OnShown(EventArgs e)
+
+        public bool SkipHotkeyResume { get { return _suppressResumeOnClose; } }
+
+        protected override async void OnShown(EventArgs e)
         {
             base.OnShown(e);
             ApplyNativeControlThemes(this, _isDarkMode);
-            // Do not auto-focus the hotkey input box on open so no cursor blinks unexpectedly
             ActiveControl = null;
-            if (_onSuspendHotkeys != null)
-            {
-                _onSuspendHotkeys();
-            }
+            FitToWorkingArea();
+            await LoadStartupStateAsync();
         }
 
-        protected override void OnFormClosed(FormClosedEventArgs e)
+        protected override void OnResizeEnd(EventArgs e)
         {
-            base.OnFormClosed(e);
-            if (!_suppressResumeOnClose && _onResumeHotkeys != null)
+            base.OnResizeEnd(e);
+            if (Visible) FitToWorkingArea();
+        }
+
+        protected override void OnLocationChanged(EventArgs e)
+        {
+            base.OnLocationChanged(e);
+            if (!_inMoveLoop && !_fittingWorkArea && IsHandleCreated && Visible &&
+                Screen.FromHandle(Handle).DeviceName != _fittedDisplay)
+                BeginInvoke(new Action(FitToWorkingArea));
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == 0x0231) _inMoveLoop = true;
+            if (message.Msg == 0x0232) _inMoveLoop = false;
+            base.WndProc(ref message);
+            if ((message.Msg == 0x02E0 || message.Msg == 0x007E) && IsHandleCreated && !IsDisposed)
+                BeginInvoke(new Action(FitToWorkingArea));
+        }
+
+        private void FitToWorkingArea()
+        {
+            if (_fittingWorkArea || _settingsContent == null || !IsHandleCreated || IsDisposed) return;
+            _fittingWorkArea = true;
+            try
             {
-                _onResumeHotkeys();
+                Screen screen = Screen.FromHandle(Handle);
+                _fittedDisplay = screen.DeviceName;
+                Rectangle area = screen.WorkingArea;
+                Size nonClient = Size - ClientSize;
+                Size desired = new Size(_settingsContent.AutoScrollMinSize.Width + SystemInformation.VerticalScrollBarWidth,
+                    _settingsContent.AutoScrollMinSize.Height + _settingsFooter.Height);
+                ClientSize = new Size(Math.Max(1, Math.Min(desired.Width, area.Width - nonClient.Width)),
+                    Math.Max(1, Math.Min(desired.Height, area.Height - nonClient.Height)));
+                Location = new Point(Math.Max(area.Left, Math.Min(Left, area.Right - Width)),
+                    Math.Max(area.Top, Math.Min(Top, area.Bottom - Height)));
             }
+            finally { _fittingWorkArea = false; }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (_busy && e.CloseReason != CloseReason.WindowsShutDown) e.Cancel = true;
+            base.OnFormClosing(e);
+        }
+
+        private async Task LoadStartupStateAsync()
+        {
+            _chkStartup.Enabled = false;
+            _toolTip.SetToolTip(_chkStartup, "正在查询当前账户的开机自启状态…");
+            StartupManager.StartupState state = await StartupManager.QueryStartupAsync();
+            if (IsDisposed) return;
+            _startupState = state;
+            if (state.AccountsDiffer)
+                _lblStatus.Text = _accountStatus + "（登录账户 " + (state.SessionAccount ?? "未确认") + "）";
+            _toolTip.SetToolTip(_chkStartup, state.Description);
+            _chkStartup.Text = state.Error != null ? "自启状态未知" :
+                state.HasDisabledTask && !state.Enabled ? "自启任务已停用" : "开机自动启动";
+            _chkStartup.CheckState = state.Error != null ? CheckState.Indeterminate :
+                (state.Enabled ? CheckState.Checked : CheckState.Unchecked);
+            _chkStartup.Enabled = state.Error == null;
         }
 
         protected override void Dispose(bool disposing)
@@ -516,15 +582,11 @@ namespace Win11Center
 
         private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
         {
-            if (e.Category != UserPreferenceCategory.General || IsDisposed)
+            if (IsDisposed)
             {
                 return;
             }
-            bool nowDark = StartupManager.IsWindowsDarkMode();
-            if (nowDark == _isDarkMode)
-            {
-                return;
-            }
+            bool nowDark = !SystemInformation.HighContrast && StartupManager.IsWindowsDarkMode();
             if (InvokeRequired)
             {
                 try
@@ -610,7 +672,7 @@ namespace Win11Center
                 "• 单击修饰键（默认左 Ctrl，自动忽略长按、组合键及 Ctrl+鼠标/滚轮操作）\n" +
                 "• 纯修饰键组合（如 Ctrl + Win）\n" +
                 "• 常规组合键（如 Alt + G、Ctrl + Shift + C）\n" +
-                "• 独立功能键（F1~F24、Pause、ScrollLock）";
+                "• 独立功能键（F1~F24，F12 为系统保留；另支持 Pause、ScrollLock）";
 
             Label lblCenterHk = new Label();
             lblCenterHk.Text = "居中当前窗口：";
@@ -678,7 +740,7 @@ namespace Win11Center
                 _chkAutoDialogs,
                 "自动居中模式下，是否同时处理软件附带的从属弹窗（如设置窗、另存为、确认框等）。\n" +
                 "• 默认关闭，以避免部分软件的自定义悬浮面板或定位弹窗被拉偏；\n" +
-                "• 文件资源管理器的复制/移动进度窗不受此项限制，始终参与自动居中；\n" +
+                "• 文件资源管理器的标准对话框仅支持手动居中。复制/移动进度窗可参与自动居中；\n" +
                 "• 仅在「启用自动居中」开启时生效。");
 
             _chkRestoreMax = new ThemedCheckBox();
@@ -736,9 +798,8 @@ namespace Win11Center
             _toolTip.SetToolTip(
                 _chkStartup,
                 "随 Windows 登录自动在后台静默启动：\n" +
-                "• 管理员权限下开启：创建系统计划任务，开机免 UAC 弹窗直接以管理员身份启动；\n" +
-                "• 普通权限下开启：写入当前用户注册表启动项（HKCU\\...\\Run）。\n" +
-                "移动 Win11Center.exe 位置后重新运行，会自动同步更新自启路径。");
+                "• 便携模式使用当前用户的 Run 启动项。\n" +
+                "• 受管理员保护的标准安装目录可使用当前账户的计划任务。");
 
             Label lblBuiltInBlock = new Label();
             lblBuiltInBlock.Text =
@@ -843,7 +904,7 @@ namespace Win11Center
             _toolTip.SetToolTip(
                 _txtProcessName,
                 "输入要排除的进程名（不区分大小写，可省略 .exe 后缀，如 WeChat）。\n" +
-                "支持用逗号或分号一次输入多个进程名，按回车可直接添加。");
+                "每次输入一个文件名。文件名可以包含逗号或分号。");
 
             Button btnAddExclude = new Button();
             btnAddExclude.Text = "添加进程";
@@ -862,14 +923,14 @@ namespace Win11Center
             _lblStatus.ForeColor = Color.FromArgb(80, 80, 80);
             _lblStatus.Tag = "muted";
             _lblStatus.Location = new Point(pad, y + 2);
-            _lblStatus.Text = elevated
-                ? "当前权限：管理员（可居中高权限窗口）"
-                : "当前权限：普通权限（无法居中管理员窗口）";
+            _lblStatus.Text = _accountStatus = elevated
+                ? "管理员权限  |  " + StartupManager.RunningAccount
+                : "普通权限  |  " + StartupManager.RunningAccount;
             Controls.Add(_lblStatus);
             _toolTip.SetToolTip(
                 _lblStatus,
                 elevated
-                    ? "当前以管理员权限运行，可以居中任务管理器、设备管理器、管理员终端等高权限窗口，\n且开启「开机自动启动」时会创建免 UAC 计划任务。"
+                    ? "当前以管理员权限运行，可以居中任务管理器、设备管理器、管理员终端等高权限窗口，\n受管理员保护的标准安装目录可使用计划任务自启。"
                     : "受 Windows UIPI 安全机制限制，普通权限下无法移动以管理员身份运行的窗口（如任务管理器）。\n如需支持，可点击下方「以管理员身份重启」进行提权。");
 
             y += 28;
@@ -892,7 +953,7 @@ namespace Win11Center
                 btnElevate.Size = new Size(128, 32);
                 btnElevate.Click += OnRestartElevated;
                 Controls.Add(btnElevate);
-                _toolTip.SetToolTip(btnElevate, "通过 UAC 提权以管理员身份重启 Win11Center，以支持居中任务管理器等高权限窗口，\n并支持免 UAC 计划任务开机自启。");
+                _toolTip.SetToolTip(btnElevate, "通过 UAC 提权以管理员身份重启 Win11Center，以支持居中任务管理器等高权限窗口，\n便携模式仍使用当前账户的普通自启。");
                 leftBtnX += 128 + 6;
             }
 
@@ -904,7 +965,7 @@ namespace Win11Center
             btnClean.Size = new Size(78, 32);
             btnClean.Click += OnCleanAndExitClick;
             Controls.Add(btnClean);
-            _toolTip.SetToolTip(btnClean, "删除注册表配置项（HKCU\\Software\\Win11Center）、取消开机自启并退出程序；\n退出后直接删除 Win11Center.exe 即可彻底卸载，不留残留。");
+            _toolTip.SetToolTip(btnClean, "删除注册表配置项（HKCU\\Software\\Win11Center）、取消开机自启并退出程序；\n清理结果会在退出前显示。");
 
             Button btnCancel = new Button();
             btnCancel.Text = "取消";
@@ -922,6 +983,23 @@ namespace Win11Center
             Controls.Add(btnSave);
             _toolTip.SetToolTip(btnSave, "立即生效并保存所有设置到当前用户注册表（不生成磁盘配置文件），随后关闭设置窗口。");
 
+
+            _settingsContent = new Panel { Dock = DockStyle.Fill, AutoScroll = true, TabIndex = 0 };
+            _settingsFooter = new Panel { Dock = DockStyle.Bottom, Height = 48, TabIndex = 1 };
+            foreach (Control control in Controls.Cast<Control>().ToArray())
+            {
+                if (control == btnSave || control == btnCancel) continue;
+                _settingsContent.Controls.Add(control);
+            }
+            _settingsContent.AutoScrollMinSize = new Size(ClientSize.Width, y + 40);
+
+            Controls.Add(_settingsContent);
+            Controls.Add(_settingsFooter);
+            _settingsFooter.Controls.Add(btnSave);
+            _settingsFooter.Controls.Add(btnCancel);
+            btnCancel.Location = new Point(_settingsFooter.ClientSize.Width - pad - btnCancel.Width, 6);
+            btnSave.Location = new Point(btnCancel.Left - 6 - btnSave.Width, 6);
+            btnSave.Anchor = btnCancel.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             AcceptButton = btnSave;
             CancelButton = btnCancel;
             // Set AutoScaleMode after all 96-DPI positions and sizes are computed to prevent compounding scale factors
@@ -939,8 +1017,10 @@ namespace Win11Center
             _chkAutoDialogs.Checked = _workingConfig.AutoCenterDialogs;
             _chkRestoreMax.Checked = _workingConfig.RestoreMaximizedOnManual;
             _chkVisualBias.Checked = _workingConfig.VisualCenterBias;
-            _cmbMonitorMode.SelectedIndex = (int)_workingConfig.MonitorMode;
-            _chkStartup.Checked = StartupManager.IsStartupEnabled();
+            int monitor = (int)_workingConfig.MonitorMode;
+            _cmbMonitorMode.SelectedIndex = monitor >= 0 && monitor < _cmbMonitorMode.Items.Count ? monitor : 0;
+            _chkStartup.Enabled = false;
+            _chkStartup.CheckState = CheckState.Indeterminate;
 
             _lstExcluded.Items.Clear();
             for (int i = 0; i < _workingConfig.ExcludedProcesses.Count; i++)
@@ -984,7 +1064,7 @@ namespace Win11Center
 
         private void AddExcludedProcessName(string rawName)
         {
-            string name = AppConfig.NormalizeProcessName(rawName);
+            string name = rawName;
             if (name.Length > 0 && !AppConfig.ContainsIgnoreCase(_workingConfig.ExcludedProcesses, name))
             {
                 _workingConfig.ExcludedProcesses.Add(name);
@@ -999,11 +1079,12 @@ namespace Win11Center
             {
                 return;
             }
-            string[] items = text.Split(new char[] { ',', '，', ';', '；' }, StringSplitOptions.RemoveEmptyEntries);
-            for (int i = 0; i < items.Length; i++)
+            if (AppConfig.NormalizeProcessName(text).Length == 0)
             {
-                AddExcludedProcessName(items[i]);
+                MessageBox.Show(this, "请输入有效的程序文件名。", "排除进程", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
             }
+            AddExcludedProcessName(AppConfig.NormalizeProcessName(text));
             _txtProcessName.Clear();
         }
 
@@ -1039,9 +1120,21 @@ namespace Win11Center
             }
         }
 
+
+        private sealed class ProcessCandidate
+        {
+            public string FileName;
+            public string Title;
+
+            public override string ToString()
+            {
+                return FileName + "  (" + Title + ")";
+            }
+        }
+
         private void OnPickRunningProcess(object sender, EventArgs e)
         {
-            List<string> candidates = new List<string>();
+            List<ProcessCandidate> candidates = new List<ProcessCandidate>();
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             uint selfPid = (uint)Process.GetCurrentProcess().Id;
 
@@ -1057,7 +1150,7 @@ namespace Win11Center
                 {
                     return true;
                 }
-                string proc = AppConfig.NormalizeProcessName(NativeMethods.GetProcessNameFromWindow(hWnd));
+                string proc = NativeMethods.GetProcessNameFromWindow(hWnd);
                 string title = NativeMethods.GetWindowTitleText(hWnd);
                 if (proc.Length > 0 && title.Length > 0 && !seen.Contains(proc))
                 {
@@ -1070,13 +1163,13 @@ namespace Win11Center
                     if (idCheck.Allowed)
                     {
                         seen.Add(proc);
-                        candidates.Add(proc + "  (" + title + ")");
+                        candidates.Add(new ProcessCandidate { FileName = proc, Title = title });
                     }
                 }
                 return true;
             }, IntPtr.Zero);
 
-            candidates.Sort(StringComparer.OrdinalIgnoreCase);
+            candidates.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.FileName, b.FileName));
 
             if (candidates.Count == 0)
             {
@@ -1116,16 +1209,25 @@ namespace Win11Center
                 }
                 picker.Controls.Add(lb);
 
+
+                HashSet<ProcessCandidate> selected = new HashSet<ProcessCandidate>();
+                Action rememberSelection = delegate
+                {
+                    selected.ExceptWith(lb.Items.Cast<ProcessCandidate>());
+                    selected.UnionWith(lb.SelectedItems.Cast<ProcessCandidate>());
+                };
                 txtSearch.TextChanged += delegate
                 {
+                    rememberSelection();
                     string query = txtSearch.Text != null ? txtSearch.Text.Trim() : string.Empty;
                     lb.BeginUpdate();
                     lb.Items.Clear();
                     for (int i = 0; i < candidates.Count; i++)
                     {
-                        if (query.Length == 0 || candidates[i].IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+                        if (query.Length == 0 || candidates[i].ToString().IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
                         {
-                            lb.Items.Add(candidates[i]);
+                            int itemIndex = lb.Items.Add(candidates[i]);
+                            if (selected.Contains(candidates[i])) lb.SetSelected(itemIndex, true);
                         }
                     }
                     lb.EndUpdate();
@@ -1173,15 +1275,11 @@ namespace Win11Center
                 _activePicker = picker;
                 try
                 {
-                    if (picker.ShowDialog(this) == DialogResult.OK && lb.SelectedItems.Count > 0)
+                    if (picker.ShowDialog(this) == DialogResult.OK)
                     {
-                        for (int i = 0; i < lb.SelectedItems.Count; i++)
-                        {
-                            string item = lb.SelectedItems[i].ToString();
-                            int sep = item.IndexOf("  (");
-                            string procName = sep > 0 ? item.Substring(0, sep) : item;
-                            AddExcludedProcessName(procName);
-                        }
+                        rememberSelection();
+                        foreach (ProcessCandidate candidate in candidates)
+                            if (selected.Contains(candidate)) AddExcludedProcessName(candidate.FileName);
                     }
                 }
                 finally
@@ -1194,56 +1292,75 @@ namespace Win11Center
         private void OnTestCenterSelf(object sender, EventArgs e)
         {
             AppConfig previewCfg = CollectUiConfig();
-            CenterResult res = WindowCenterEngine.CenterWindow(Handle, previewCfg, false);
-            if (res.Succeeded)
+            _lblStatus.Text = "正在定位本窗口…";
+            WindowCenterEngine.RequestCenter(Handle, previewCfg, false, () => !IsDisposed, result =>
             {
-                _lblStatus.Text = "自测成功：已精准视觉居中至 (" + res.TargetX + ", " + res.TargetY + ")";
-            }
-            else
-            {
-                _lblStatus.Text = "自测跳过/失败：" + res.Message;
-            }
+                if (IsDisposed) return;
+                _lblStatus.Text = result.Succeeded
+                    ? "居中位置  (" + result.TargetX + ", " + result.TargetY + ")"
+                    : "居中未完成  " + result.Message;
+            });
         }
 
-        private void OnRestartElevated(object sender, EventArgs e)
+        private async void OnRestartElevated(object sender, EventArgs e)
         {
+            if (_busy) return;
+            AppConfig draft = CollectUiConfig();
+            bool? startupChange = GetStartupChange();
+            if (startupChange.HasValue || HasConfigChanges(draft, _initialConfig))
+            {
+                DialogResult choice = MessageBox.Show(this,
+                    "保存草稿后重启？\n\n是：保存并重启\n否：提升成功后放弃草稿\n取消：返回设置\n\n使用其他账户的凭据时，重启后会载入该账户的设置。",
+                    "以管理员身份重启", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button3);
+                if (choice == DialogResult.Cancel) return;
+                if (choice == DialogResult.Yes && !await SaveDraftAsync()) return;
+            }
+            else if (MessageBox.Show(this, "使用其他账户的凭据时，重启后会载入该账户的设置。继续提升吗？",
+                "以管理员身份重启", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK)
+            {
+                return;
+            }
             if (StartupManager.RestartAsAdministrator())
             {
                 _suppressResumeOnClose = true;
                 Application.Exit();
             }
+            else if (_releaseValidatedHotkey != null)
+            {
+                _releaseValidatedHotkey();
+            }
         }
 
-        private void OnCleanAndExitClick(object sender, EventArgs e)
+        private async void OnCleanAndExitClick(object sender, EventArgs e)
         {
-            DialogResult dr = MessageBox.Show(
-                this,
-                "将删除本程序的所有注册表配置项、取消开机自启，并清理可能存在的旧版配置文件，然后退出程序。\n\n退出后直接删除 Win11Center.exe 即可彻底卸载，不留任何残留。\n\n确定要清理并退出吗？",
-                "清理配置与痕迹",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Warning,
-                MessageBoxDefaultButton.Button2);
+            if (_busy) return;
+            DialogResult answer = MessageBox.Show(this,
+                "删除当前账户的配置和自启入口，以及已知的旧版配置文件，然后退出？",
+                "清理配置", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            if (answer != DialogResult.Yes) return;
 
-            if (dr != DialogResult.Yes)
+            SetBusy(true);
+            try
             {
-                return;
+                while (true)
+                {
+                    string error = await Task.Factory.StartNew(delegate
+                    {
+                        string result;
+                        AppConfig.CleanAllTraces(out result);
+                        return result;
+                    });
+                    if (error.Length == 0) break;
+                    DialogResult retry = MessageBox.Show(this, error + "\n\n可重试清理。选择「取消」将保留剩余项并退出。",
+                        "部分项目未能清理", MessageBoxButtons.RetryCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button1);
+                    if (retry != DialogResult.Retry) break;
+                }
             }
-
-            string err;
-            AppConfig.CleanAllTraces(out err);
-            if (!string.IsNullOrEmpty(err))
-            {
-                MessageBox.Show(this, err, "清理提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
+            finally { SetBusy(false); }
 
             _suppressResumeOnClose = true;
-            DialogResult = DialogResult.Abort;
             Close();
-
-            if (_onCleanAndExit != null)
-            {
-                _onCleanAndExit();
-            }
+            if (_onCleanAndExit != null) _onCleanAndExit();
         }
 
         private AppConfig CollectUiConfig()
@@ -1259,27 +1376,87 @@ namespace Win11Center
             return cfg;
         }
 
-        private void OnSaveClick(object sender, EventArgs e)
+
+        internal static bool HasConfigChanges(AppConfig draft, AppConfig initial)
         {
-            AppConfig newCfg = CollectUiConfig();
+            return !draft.CenterHotkey.EqualsBinding(initial.CenterHotkey) ||
+                draft.AutoCenterEnabled != initial.AutoCenterEnabled || draft.AutoCenterOnFocus != initial.AutoCenterOnFocus ||
+                draft.AutoCenterDialogs != initial.AutoCenterDialogs || draft.RestoreMaximizedOnManual != initial.RestoreMaximizedOnManual ||
+                draft.VisualCenterBias != initial.VisualCenterBias || draft.MonitorMode != initial.MonitorMode ||
+                !draft.ExcludedProcesses.SequenceEqual(initial.ExcludedProcesses, StringComparer.OrdinalIgnoreCase);
+        }
 
-            string startupErr;
-            if (!StartupManager.SetStartupEnabled(_chkStartup.Checked, out startupErr))
-            {
-                MessageBox.Show(this, "更新开机自启失败：" + startupErr, "错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
+        internal AppConfig MergeDraft(AppConfig draft, AppConfig live)
+        {
+            AppConfig result = live.Clone();
+            AppConfig initial = _initialConfig;
+            result.CenterHotkey = MergeField(draft.CenterHotkey, initial.CenterHotkey, live.CenterHotkey,
+                (a, b) => a.EqualsBinding(b), "居中快捷键").Clone();
+            result.AutoCenterEnabled = MergeField(draft.AutoCenterEnabled, initial.AutoCenterEnabled, live.AutoCenterEnabled, null, "自动居中");
+            result.AutoCenterOnFocus = MergeField(draft.AutoCenterOnFocus, initial.AutoCenterOnFocus, live.AutoCenterOnFocus, null, "聚焦时居中");
+            result.AutoCenterDialogs = MergeField(draft.AutoCenterDialogs, initial.AutoCenterDialogs, live.AutoCenterDialogs, null, "弹窗居中");
+            result.RestoreMaximizedOnManual = MergeField(draft.RestoreMaximizedOnManual, initial.RestoreMaximizedOnManual, live.RestoreMaximizedOnManual, null, "还原最大化窗口");
+            result.VisualCenterBias = MergeField(draft.VisualCenterBias, initial.VisualCenterBias, live.VisualCenterBias, null, "视觉重心");
+            result.MonitorMode = MergeField(draft.MonitorMode, initial.MonitorMode, live.MonitorMode, null, "目标显示器");
+            result.ExcludedProcesses = new List<string>(MergeField(draft.ExcludedProcesses, initial.ExcludedProcesses, live.ExcludedProcesses,
+                (a, b) => a.SequenceEqual(b, StringComparer.OrdinalIgnoreCase), "排除名单"));
+            return result;
+        }
 
-            if (_onApplyConfig != null)
+        private T MergeField<T>(T draft, T initial, T live, Func<T, T, bool> equal, string label)
+        {
+            if (equal == null) equal = EqualityComparer<T>.Default.Equals;
+            if (equal(draft, initial)) return live;
+            if (equal(live, initial) || equal(draft, live)) return draft;
+            DialogResult answer = MessageBox.Show(this, label + "在设置打开期间发生了变化。\n\n使用此表单的值？选择「否」保留当前值。",
+                "设置冲突", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+            if (answer == DialogResult.Cancel) throw new OperationCanceledException();
+            return answer == DialogResult.Yes ? draft : live;
+        }
+
+        private bool? GetStartupChange()
+        {
+            if (_startupState == null || _startupState.Error != null || _chkStartup.Checked == _startupState.Enabled) return null;
+            return _chkStartup.Checked;
+        }
+
+        private void SetBusy(bool busy)
+        {
+            _busy = busy;
+            _settingsContent.Enabled = !busy;
+            _settingsFooter.Enabled = !busy;
+        }
+
+        private async Task<bool> SaveDraftAsync()
+        {
+            if (_busy) return false;
+            AppConfig draft = CollectUiConfig();
+            bool? startupChange = GetStartupChange();
+            SetBusy(true);
+            try
             {
-                string err = _onApplyConfig(newCfg);
-                if (!string.IsNullOrEmpty(err))
+                string error = await _onApplyConfig(draft, startupChange, _startupState);
+                if (error.Length > 0)
                 {
-                    MessageBox.Show(this, err, "快捷键冲突或配置警告", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
+                    MessageBox.Show(this, error, "保存设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return false;
                 }
+                _initialConfig = draft;
+                if (startupChange.HasValue) await LoadStartupStateAsync();
+                return true;
             }
+            catch (OperationCanceledException) { return false; }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, "保存设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+            finally { SetBusy(false); }
+        }
 
-            _suppressResumeOnClose = true;
+        private async void OnSaveClick(object sender, EventArgs e)
+        {
+            if (!await SaveDraftAsync()) return;
             DialogResult = DialogResult.OK;
             Close();
         }
@@ -1310,9 +1487,10 @@ namespace Win11Center
 
         private void OnToolTipDraw(object sender, DrawToolTipEventArgs e)
         {
-            Color bg = _isDarkMode ? Color.FromArgb(43, 43, 43) : Color.FromArgb(255, 255, 255);
-            Color border = _isDarkMode ? Color.FromArgb(84, 84, 84) : Color.FromArgb(204, 204, 204);
-            Color fg = _isDarkMode ? Color.FromArgb(240, 240, 240) : Color.FromArgb(30, 30, 30);
+            bool highContrast = SystemInformation.HighContrast;
+            Color bg = highContrast ? SystemColors.Info : _isDarkMode ? Color.FromArgb(43, 43, 43) : Color.FromArgb(255, 255, 255);
+            Color border = highContrast ? SystemColors.InfoText : _isDarkMode ? Color.FromArgb(84, 84, 84) : Color.FromArgb(204, 204, 204);
+            Color fg = highContrast ? SystemColors.InfoText : _isDarkMode ? Color.FromArgb(240, 240, 240) : Color.FromArgb(30, 30, 30);
 
             using (SolidBrush bgBrush = new SolidBrush(bg))
             {
@@ -1372,7 +1550,9 @@ namespace Win11Center
                 return;
             }
 
-            Color bgMain = darkMode ? Color.FromArgb(32, 32, 32) : Color.FromArgb(249, 249, 249);
+            bool highContrast = SystemInformation.HighContrast;
+            darkMode = darkMode && !highContrast;
+            Color bgMain = highContrast ? SystemColors.Control : darkMode ? Color.FromArgb(32, 32, 32) : Color.FromArgb(249, 249, 249);
             Color bgInput = darkMode ? Color.FromArgb(45, 45, 45) : SystemColors.Window;
             Color bgButton = darkMode ? Color.FromArgb(52, 52, 52) : SystemColors.Control;
             Color bgButtonHover = darkMode ? Color.FromArgb(66, 66, 66) : SystemColors.ControlLight;
@@ -1380,8 +1560,8 @@ namespace Win11Center
             Color borderSubtle = darkMode ? Color.FromArgb(80, 80, 80) : Color.FromArgb(190, 190, 190);
             Color fgMain = darkMode ? Color.FromArgb(240, 240, 240) : SystemColors.ControlText;
             Color fgInput = darkMode ? Color.FromArgb(240, 240, 240) : SystemColors.WindowText;
-            Color fgMuted = darkMode ? Color.FromArgb(170, 170, 170) : Color.FromArgb(90, 90, 90);
-            Color fgDanger = darkMode ? Color.FromArgb(255, 120, 120) : Color.FromArgb(180, 45, 45);
+            Color fgMuted = highContrast ? SystemColors.ControlText : darkMode ? Color.FromArgb(170, 170, 170) : Color.FromArgb(90, 90, 90);
+            Color fgDanger = highContrast ? SystemColors.ControlText : darkMode ? Color.FromArgb(255, 120, 120) : Color.FromArgb(180, 45, 45);
 
             ThemedGroupBox tgb = root as ThemedGroupBox;
             if (tgb != null)
@@ -1390,7 +1570,7 @@ namespace Win11Center
                 tgb.BackColor = bgMain;
                 tgb.ForeColor = fgMain;
             }
-            else if (root is Form || root is GroupBox)
+            else if (root is Form || root is GroupBox || root is Panel)
             {
                 root.BackColor = bgMain;
                 root.ForeColor = fgMain;

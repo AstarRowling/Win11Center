@@ -9,36 +9,40 @@ namespace Win11Center
 {
     internal sealed class HotkeyManager : IDisposable
     {
+        public const string MessageHostCaption = "Win11Center_MessageHost";
         public const int HotkeyIdCenter = 1001;
 
         private const int WM_APP_HOOK_TRIGGER = NativeMethods.WM_APP + 1;
         private const int WM_APP_RESET_HOOK_STATE = NativeMethods.WM_APP + 2;
+        private const int WM_APP_RESUME_DISPATCH = NativeMethods.WM_APP + 3;
         private const long MaxSingleTapDurationMs = 400;
         private const long MaxModifierComboDurationMs = 600;
 
         private sealed class MessageWindow : NativeWindow, IDisposable
         {
-            private readonly Action<int> _onHotkey;
+            private readonly Action<int, bool> _onHotkey;
             private readonly Action<IntPtr> _onRawInput;
             private readonly uint _showSettingsMsg;
             private readonly Action _onShowSettings;
             private readonly Action<bool> _onResetHookState;
+            private readonly Action<int> _onResumeDispatch;
 
             public MessageWindow(
-                Action<int> onHotkey,
+                Action<int, bool> onHotkey,
                 Action<IntPtr> onRawInput,
                 uint showSettingsMsg,
                 Action onShowSettings,
-                Action<bool> onResetHookState)
+                Action<bool> onResetHookState, Action<int> onResumeDispatch, string userSuffix)
             {
                 _onHotkey = onHotkey;
                 _onRawInput = onRawInput;
                 _showSettingsMsg = showSettingsMsg;
                 _onShowSettings = onShowSettings;
                 _onResetHookState = onResetHookState;
+                _onResumeDispatch = onResumeDispatch;
 
                 CreateParams cp = new CreateParams();
-                cp.Caption = "Win11Center_MessageHost";
+                cp.Caption = MessageHostCaption + userSuffix;
                 CreateHandle(cp);
                 NativeMethods.TryAllowWindowMessage(Handle, _showSettingsMsg);
             }
@@ -50,7 +54,7 @@ namespace Win11Center
                     int id = m.WParam.ToInt32();
                     if (_onHotkey != null)
                     {
-                        _onHotkey(id);
+                        _onHotkey(id, m.Msg == WM_APP_HOOK_TRIGGER);
                     }
                 }
                 else if (m.Msg == NativeMethods.WM_INPUT)
@@ -67,11 +71,17 @@ namespace Win11Center
                         _onResetHookState(m.WParam != IntPtr.Zero);
                     }
                 }
+                else if (m.Msg == WM_APP_RESUME_DISPATCH)
+                {
+                    _onResumeDispatch(m.WParam.ToInt32());
+                }
                 else if (_showSettingsMsg != 0 && (uint)m.Msg == _showSettingsMsg)
                 {
                     if (_onShowSettings != null)
                     {
                         _onShowSettings();
+                        m.Result = new IntPtr(1);
+                        return;
                     }
                 }
                 base.WndProc(ref m);
@@ -98,24 +108,50 @@ namespace Win11Center
         private readonly HashSet<Keys> _chordMods = new HashSet<Keys>();
         private bool _chordInvalidated;
         private long _chordStartTimestamp;
+        private int _bindingGeneration = HotkeyIdCenter;
+        private bool _dispatchPaused;
+        private int _dispatchCycle;
         private int _pendingHookTriggerId;
+        private Timer _recoveryTimer;
+        private int _recoveryAttempts;
         private bool _pendingHookTriggerCanceled;
         private bool _subscribedSystemEvents;
         private bool _disposed;
 
+        public event Action<string> BindingStatusChanged;
         public event Action CenterHotkeyPressed;
         public event Action ShowSettingsRequested;
 
-        public HotkeyManager(uint showSettingsMessageId)
+        public HotkeyManager(uint showSettingsMessageId, string userSuffix = "")
         {
             _kbdProc = KeyboardHookCallback;
-            _window = new MessageWindow(OnHotkey, OnRawInput, showSettingsMessageId, OnShowSettings, OnResetHookState);
+            _window = new MessageWindow(OnHotkey, OnRawInput, showSettingsMessageId, OnShowSettings, OnResetHookState, OnResumeDispatch, userSuffix);
             SystemEvents.SessionSwitch += OnSessionSwitch;
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
             _subscribedSystemEvents = true;
         }
 
         public int LastWin32Error { get; private set; }
+
+        public bool IsActive { get { return _registeredIds.Count > 0 || (_kbdHook != IntPtr.Zero && _rawMouseRegistered); } }
+
+        public void PauseDispatch(bool paused)
+        {
+            _dispatchPaused = true;
+            int cycle = unchecked(++_dispatchCycle);
+            _pendingHookTriggerId = 0;
+            _pressedMods.Clear();
+            _chordMods.Clear();
+            _chordInvalidated = false;
+            // Resume after any hotkey messages already queued while the form was open.
+            if (!paused && !NativeMethods.PostMessage(_window.Handle, WM_APP_RESUME_DISPATCH, new IntPtr(cycle), IntPtr.Zero))
+                _dispatchPaused = false;
+        }
+
+        private void OnResumeDispatch(int cycle)
+        {
+            if (!_disposed && cycle == _dispatchCycle) _dispatchPaused = false;
+        }
 
         public bool ApplyBinding(HotkeyBinding centerBinding, out string errorMessage)
         {
@@ -136,7 +172,7 @@ namespace Win11Center
                 else
                 {
                     int err;
-                    if (!RegisterSingle(HotkeyIdCenter, centerBinding, out err))
+                    if (!RegisterSingle(_bindingGeneration, centerBinding, out err))
                     {
                         LastWin32Error = err;
                         errors.Add(FormatRegisterError("居中快捷键", centerBinding, err));
@@ -154,13 +190,18 @@ namespace Win11Center
                 }
                 else
                 {
-                    RegisterMouseRawInput();
+                    if (!RegisterMouseRawInput())
+                    {
+                        LastWin32Error = Marshal.GetLastWin32Error();
+                        errors.Add("鼠标输入监听注册失败（系统错误码 " + LastWin32Error + "），已停用修饰键快捷键。");
+                    }
                 }
             }
 
             if (errors.Count > 0)
             {
                 errorMessage = string.Join(Environment.NewLine, errors.ToArray());
+                UnregisterAll();
                 return false;
             }
 
@@ -220,12 +261,10 @@ namespace Win11Center
             }
         }
 
-        private void RegisterMouseRawInput()
+        private bool RegisterMouseRawInput()
         {
-            if (_rawMouseRegistered || _window.Handle == IntPtr.Zero)
-            {
-                return;
-            }
+            if (_rawMouseRegistered) return true;
+            if (_window.Handle == IntPtr.Zero) return false;
 
             NativeMethods.RAWINPUTDEVICE[] rid = new NativeMethods.RAWINPUTDEVICE[1];
             rid[0].usUsagePage = 0x01; // Generic Desktop Controls
@@ -233,10 +272,8 @@ namespace Win11Center
             rid[0].dwFlags = NativeMethods.RIDEV_INPUTSINK;
             rid[0].hwndTarget = _window.Handle;
 
-            if (NativeMethods.RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf(typeof(NativeMethods.RAWINPUTDEVICE))))
-            {
-                _rawMouseRegistered = true;
-            }
+            _rawMouseRegistered = NativeMethods.RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf(typeof(NativeMethods.RAWINPUTDEVICE)));
+            return _rawMouseRegistered;
         }
 
         private void UnregisterMouseRawInput()
@@ -369,7 +406,7 @@ namespace Win11Center
                     {
                         mask |= HotkeyBinding.ModifierFlagForKey(k);
                     }
-                    if (HotkeyBinding.CountModifierBits(mask) == _chordMods.Count)
+                    if (HotkeyBinding.IsModifierChord(mask, _chordMods.Count))
                     {
                         CheckAndDispatchModifierCombo(mask);
                     }
@@ -386,7 +423,7 @@ namespace Win11Center
                 _hookCenterBinding.IsSingleModifierTap &&
                 _hookCenterBinding.Key == tappedMod)
             {
-                PostDeferredHookTrigger(HotkeyIdCenter);
+                PostDeferredHookTrigger(_bindingGeneration);
             }
         }
 
@@ -396,15 +433,17 @@ namespace Win11Center
                 _hookCenterBinding.IsModifierCombo &&
                 _hookCenterBinding.Modifiers == modMask)
             {
-                PostDeferredHookTrigger(HotkeyIdCenter);
+                PostDeferredHookTrigger(_bindingGeneration);
             }
         }
 
         private void PostDeferredHookTrigger(int id)
         {
+            if (_dispatchPaused || !IsActive || _pendingHookTriggerId != 0) return;
             _pendingHookTriggerId = id;
             _pendingHookTriggerCanceled = false;
-            NativeMethods.PostMessage(_window.Handle, WM_APP_HOOK_TRIGGER, new IntPtr(id), IntPtr.Zero);
+            if (!NativeMethods.PostMessage(_window.Handle, WM_APP_HOOK_TRIGGER, new IntPtr(id), IntPtr.Zero))
+                _pendingHookTriggerId = 0;
         }
 
         private void PurgeStalePressedModifiers(Keys excludeKey)
@@ -468,6 +507,8 @@ namespace Win11Center
 
         public void UnregisterAll()
         {
+            StopRecovery();
+            AdvanceGeneration();
             foreach (int id in _registeredIds)
             {
                 NativeMethods.UnregisterHotKey(_window.Handle, id);
@@ -484,23 +525,29 @@ namespace Win11Center
             _pendingHookTriggerCanceled = false;
         }
 
-        private void OnHotkey(int id)
+
+        private void AdvanceGeneration()
         {
-            if (_pendingHookTriggerId == id)
+            _bindingGeneration = _bindingGeneration == 0xBFFF ? HotkeyIdCenter : _bindingGeneration + 1;
+        }
+
+        private void OnHotkey(int id, bool fromHook)
+        {
+            if (_disposed || _dispatchPaused || id != _bindingGeneration) return;
+            if (fromHook)
             {
+                if (_pendingHookTriggerId != id || !IsActive) return;
                 bool canceled = _pendingHookTriggerCanceled;
                 _pendingHookTriggerId = 0;
                 _pendingHookTriggerCanceled = false;
-                if (canceled)
-                {
-                    return;
-                }
+                if (canceled) return;
+            }
+            else if (!_registeredIds.Contains(id))
+            {
+                return;
             }
 
-            if (id == HotkeyIdCenter && CenterHotkeyPressed != null)
-            {
-                CenterHotkeyPressed();
-            }
+            if (CenterHotkeyPressed != null) CenterHotkeyPressed();
         }
 
         private void OnShowSettings()
@@ -549,12 +596,50 @@ namespace Win11Center
             _pendingHookTriggerId = 0;
             _pendingHookTriggerCanceled = false;
 
-            if (reinstallHook && _hookCenterBinding != null && _hookCenterBinding.UsesLowLevelHook)
+
+            if (_hookCenterBinding == null) return;
+            AdvanceGeneration();
+            StopRecovery();
+            UninstallKeyboardHook();
+            UnregisterMouseRawInput();
+            if (!reinstallHook) return;
+            _recoveryAttempts = 0;
+            RecoverHook(null, EventArgs.Empty);
+        }
+
+        private void RecoverHook(object sender, EventArgs e)
+        {
+            int error;
+            if (InstallKeyboardHook(out error) && RegisterMouseRawInput())
             {
-                UninstallKeyboardHook();
-                int ignored;
-                InstallKeyboardHook(out ignored);
+                StopRecovery();
+                if (BindingStatusChanged != null) BindingStatusChanged("");
+                return;
             }
+
+            UninstallKeyboardHook();
+            UnregisterMouseRawInput();
+            _recoveryAttempts++;
+            if (_recoveryAttempts == 1 && BindingStatusChanged != null)
+                BindingStatusChanged("恢复快捷键监听失败，正在重试。");
+            if (_recoveryAttempts >= 3)
+            {
+                StopRecovery();
+                if (BindingStatusChanged != null) BindingStatusChanged("恢复快捷键监听失败，修饰键快捷键已停用。");
+            }
+            else if (_recoveryTimer == null)
+            {
+                _recoveryTimer = new Timer { Interval = 750 };
+                _recoveryTimer.Tick += RecoverHook;
+                _recoveryTimer.Start();
+            }
+        }
+
+        private void StopRecovery()
+        {
+            if (_recoveryTimer == null) return;
+            _recoveryTimer.Dispose();
+            _recoveryTimer = null;
         }
 
         public void Dispose()

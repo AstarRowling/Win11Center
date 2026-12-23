@@ -1,468 +1,255 @@
+
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Windows.Forms;
 
 namespace Win11Center
 {
     internal sealed class AutoCenterWatcher : IDisposable
     {
-        private const int DefaultDelayMs = 60;
-        private const int SizeSettleDelayMs = 180;
-        private const int DragCheckIntervalMs = 50;
-        private const int MaxDragWaitAttempts = 8;
+        private const int DelayMs = 60;
+        private const int CandidateLifetimeMs = 500;
+        private const int MaxPendingCandidates = 40;
+
+        private sealed class Candidate
+        {
+            public WindowCenterEngine.WindowIdentity Identity;
+            public NativeMethods.RECT InitialRect;
+            public IntPtr Window;
+            public bool First;
+            public bool Focus;
+            public bool Started;
+            public bool Cancelled;
+            public Timer Timer;
+            public readonly Stopwatch Age = Stopwatch.StartNew();
+        }
 
         private readonly Func<AppConfig> _getConfig;
         private readonly NativeMethods.WinEventDelegate _eventProc;
-        private readonly HashSet<IntPtr> _seenWindows = new HashSet<IntPtr>();
-        private readonly Dictionary<IntPtr, Timer> _pendingTimers = new Dictionary<IntPtr, Timer>();
-        private readonly Dictionary<IntPtr, Timer> _settleTimers = new Dictionary<IntPtr, Timer>();
-        private readonly Timer _cleanupTimer;
-
-        private IntPtr _showHookHandle = IntPtr.Zero;
-        private IntPtr _foregroundHookHandle = IntPtr.Zero;
-        private IntPtr _lastForegroundHwnd = IntPtr.Zero;
+        private readonly Dictionary<IntPtr, WindowCenterEngine.WindowIdentity> _seen =
+            new Dictionary<IntPtr, WindowCenterEngine.WindowIdentity>();
+        private readonly Dictionary<IntPtr, Candidate> _pending = new Dictionary<IntPtr, Candidate>();
+        private readonly Timer _maintenance;
+        private readonly uint _ownPid;
+        private IntPtr _showHook;
+        private IntPtr _focusHook;
+        private IntPtr _destroyHook;
+        private IntPtr _dragHook;
+        private IntPtr _lastForeground;
+        private bool _active;
         private bool _disposed;
 
-        public bool IsRunning
-        {
-            get { return _showHookHandle != IntPtr.Zero || _foregroundHookHandle != IntPtr.Zero; }
-        }
+        public event Action CapabilityChanged;
+        public bool WatchesShow { get { return _showHook != IntPtr.Zero; } }
+        public bool WatchesFocus { get { return _focusHook != IntPtr.Zero; } }
+        public bool WatchesLifetime { get { return _destroyHook != IntPtr.Zero && _dragHook != IntPtr.Zero; } }
 
         public AutoCenterWatcher(Func<AppConfig> getConfig)
         {
             _getConfig = getConfig;
-            _eventProc = new NativeMethods.WinEventDelegate(OnWinEvent);
-
-            _cleanupTimer = new Timer();
-            _cleanupTimer.Interval = 30000;
-            _cleanupTimer.Tick += OnCleanupTick;
+            _eventProc = OnWinEvent;
+            using (Process self = Process.GetCurrentProcess()) _ownPid = (uint)self.Id;
+            _maintenance = new Timer { Interval = 3000 };
+            _maintenance.Tick += Maintain;
         }
 
         public void Start()
         {
-            if (_disposed || IsRunning)
+            if (_disposed) return;
+            if (!_active)
             {
-                return;
+                _active = true;
+                _seen.Clear();
+                NativeMethods.EnumWindows(delegate(IntPtr hwnd, IntPtr data)
+                {
+                    if (NativeMethods.IsWindowVisible(hwnd)) MarkSeen(hwnd);
+                    return true;
+                }, IntPtr.Zero);
+                _lastForeground = NativeMethods.GetForegroundWindow();
             }
-
-            // Snapshot already-open windows so enabling auto-center does not yank existing windows around
-            SnapshotExistingWindows();
-            _lastForegroundHwnd = NativeMethods.GetForegroundWindow();
-
-            _showHookHandle = NativeMethods.SetWinEventHook(
-                NativeMethods.EVENT_OBJECT_SHOW,
-                NativeMethods.EVENT_OBJECT_SHOW,
-                IntPtr.Zero,
-                _eventProc,
-                0,
-                0,
-                NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS);
-
-            _foregroundHookHandle = NativeMethods.SetWinEventHook(
-                NativeMethods.EVENT_SYSTEM_FOREGROUND,
-                NativeMethods.EVENT_SYSTEM_FOREGROUND,
-                IntPtr.Zero,
-                _eventProc,
-                0,
-                0,
-                NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS);
-
-            if (IsRunning)
-            {
-                _cleanupTimer.Start();
-            }
+            RefreshHooks();
+            _maintenance.Start();
         }
 
         public void Stop()
         {
-            _cleanupTimer.Stop();
-            ClearPendingTimers();
-
-            if (_showHookHandle != IntPtr.Zero)
-            {
-                NativeMethods.UnhookWinEvent(_showHookHandle);
-                _showHookHandle = IntPtr.Zero;
-            }
-
-            if (_foregroundHookHandle != IntPtr.Zero)
-            {
-                NativeMethods.UnhookWinEvent(_foregroundHookHandle);
-                _foregroundHookHandle = IntPtr.Zero;
-            }
-
-            _lastForegroundHwnd = IntPtr.Zero;
+            _active = false;
+            InvalidatePolicy();
+            _seen.Clear();
+            RefreshHooks();
+            if (!_disposed) _maintenance.Start();
         }
 
-        private void SnapshotExistingWindows()
+        public void InvalidatePolicy()
         {
-            _seenWindows.Clear();
-            NativeMethods.EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
-            {
-                if (NativeMethods.IsWindowVisible(hWnd))
-                {
-                    _seenWindows.Add(hWnd);
-                }
-                return true;
-            }, IntPtr.Zero);
+            foreach (Candidate candidate in new List<Candidate>(_pending.Values)) Complete(candidate, true);
+            WindowCenterEngine.CancelAutomaticRequests();
         }
 
-        private void OnWinEvent(
-            IntPtr hWinEventHook,
-            uint eventType,
-            IntPtr hwnd,
-            int idObject,
-            int idChild,
-            uint dwEventThread,
-            uint dwmsEventTime)
+        private void RefreshHooks()
         {
-            if (_disposed || hwnd == IntPtr.Zero)
+            bool show = WatchesShow, focus = WatchesFocus, lifetime = WatchesLifetime;
+            ConfigureHook(ref _showHook, NativeMethods.EVENT_OBJECT_SHOW, _active, NativeMethods.WINEVENT_SKIPOWNPROCESS);
+            ConfigureHook(ref _focusHook, NativeMethods.EVENT_SYSTEM_FOREGROUND, _active && _getConfig().AutoCenterOnFocus, 0);
+            if (!focus && WatchesFocus) _lastForeground = NativeMethods.GetForegroundWindow();
+            ConfigureHook(ref _destroyHook, NativeMethods.EVENT_OBJECT_DESTROY, !_disposed, 0);
+            ConfigureHook(ref _dragHook, NativeMethods.EVENT_SYSTEM_MOVESIZESTART, !_disposed, 0);
+            if ((show != WatchesShow || focus != WatchesFocus || lifetime != WatchesLifetime) && CapabilityChanged != null)
+                CapabilityChanged();
+        }
+
+        private void ConfigureHook(ref IntPtr hook, uint eventId, bool enabled, uint flags)
+        {
+            if (enabled && hook == IntPtr.Zero)
+                hook = NativeMethods.SetWinEventHook(eventId, eventId, IntPtr.Zero, _eventProc, 0, 0,
+                    flags | NativeMethods.WINEVENT_OUTOFCONTEXT);
+            if (!enabled && hook != IntPtr.Zero)
             {
+                NativeMethods.UnhookWinEvent(hook);
+                hook = IntPtr.Zero;
+            }
+        }
+
+        private void OnWinEvent(IntPtr hook, uint eventType, IntPtr hwnd, int objectId, int childId, uint thread, uint eventTime)
+        {
+            if (_disposed || hwnd == IntPtr.Zero || objectId != NativeMethods.OBJID_WINDOW || childId != NativeMethods.CHILDID_SELF)
+                return;
+            if (eventType == NativeMethods.EVENT_OBJECT_DESTROY)
+            {
+                _seen.Remove(hwnd);
+                CancelWindow(hwnd, false);
+                if (_lastForeground == hwnd) _lastForeground = IntPtr.Zero;
                 return;
             }
-
-            if (idObject != NativeMethods.OBJID_WINDOW || idChild != NativeMethods.CHILDID_SELF)
+            if (eventType == NativeMethods.EVENT_SYSTEM_MOVESIZESTART)
             {
+                CancelWindow(hwnd, true);
                 return;
             }
+            if (!_active || !WatchesLifetime || NativeMethods.GetAncestor(hwnd, NativeMethods.GA_ROOT) != hwnd) return;
 
-            AppConfig cfg = _getConfig();
-            if (cfg == null || !cfg.AutoCenterEnabled)
+            bool focus = eventType == NativeMethods.EVENT_SYSTEM_FOREGROUND;
+            if (focus)
             {
-                return;
+                if (hook != _focusHook || hwnd == _lastForeground) return;
+                _lastForeground = hwnd;
             }
+            else if (hook != _showHook || WasSeen(hwnd)) return;
 
-            // Must be top-level root window
-            if (NativeMethods.GetAncestor(hwnd, NativeMethods.GA_ROOT) != hwnd)
+            WindowCenterEngine.WindowIdentity identity = new WindowCenterEngine.WindowIdentity(hwnd);
+            if (identity.Pid == _ownPid || identity.Thread == 0) return;
+            Candidate candidate;
+            if (_pending.TryGetValue(hwnd, out candidate))
             {
-                return;
-            }
-
-            // Fast pre-filter on child style before scheduling delay timer
-            uint style = NativeMethods.GetWindowLongUnsigned(hwnd, NativeMethods.GWL_STYLE);
-            if ((style & NativeMethods.WS_CHILD) != 0)
-            {
-                return;
-            }
-
-            bool isFocusEvent = (eventType == NativeMethods.EVENT_SYSTEM_FOREGROUND);
-            if (isFocusEvent)
-            {
-                if (!cfg.AutoCenterOnFocus)
+                if (candidate.Identity.Matches(hwnd))
                 {
-                    _lastForegroundHwnd = hwnd;
+                    candidate.First |= !focus;
+                    candidate.Focus |= focus;
                     return;
                 }
-
-                if (hwnd == _lastForegroundHwnd)
-                {
-                    return;
-                }
-                _lastForegroundHwnd = hwnd;
-
-                ScheduleFocusCenter(hwnd);
-                return;
+                Complete(candidate, true);
+                WindowCenterEngine.Cancel(hwnd);
             }
+            if (_pending.Count >= MaxPendingCandidates) return;
 
-            // EVENT_OBJECT_SHOW: only handle first appearance of a new window
-            if (_seenWindows.Contains(hwnd) || _pendingTimers.ContainsKey(hwnd))
+            NativeMethods.RECT initial;
+            if (!NativeMethods.GetWindowRect(hwnd, out initial)) return;
+            candidate = new Candidate
             {
-                return;
-            }
-
-            ScheduleNewWindowCenter(hwnd);
-        }
-
-        private void ScheduleNewWindowCenter(IntPtr hwnd)
-        {
-            CancelPendingTimer(hwnd);
-
-            Timer t = new Timer();
-            t.Interval = DefaultDelayMs;
-            IntPtr targetHwnd = hwnd;
-            t.Tick += delegate(object sender, EventArgs e)
-            {
-                t.Stop();
-                t.Dispose();
-                _pendingTimers.Remove(targetHwnd);
-                ProcessNewWindowCandidate(targetHwnd);
+                Window = hwnd, Identity = identity, InitialRect = initial, First = !focus, Focus = focus,
+                Timer = new Timer { Interval = DelayMs }
             };
-            _pendingTimers[hwnd] = t;
-            t.Start();
+            candidate.Timer.Tick += delegate { ProcessCandidate(candidate); };
+            _pending.Add(hwnd, candidate);
+            candidate.Timer.Start();
         }
 
-        private void ScheduleFocusCenter(IntPtr hwnd)
+        public void CancelWindow(IntPtr hwnd, bool rememberFirst)
         {
-            CancelPendingTimer(hwnd);
-
-            NativeMethods.RECT initialRect;
-            bool hasInitialRect = NativeMethods.GetWindowRect(hwnd, out initialRect);
-            int dragWaitAttempts = 0;
-
-            Timer t = new Timer();
-            t.Interval = DefaultDelayMs;
-            IntPtr targetHwnd = hwnd;
-            t.Tick += delegate(object sender, EventArgs e)
+            Candidate candidate;
+            if (_pending.TryGetValue(hwnd, out candidate))
             {
-                if (_disposed || !NativeMethods.IsWindow(targetHwnd))
-                {
-                    CancelPendingTimer(targetHwnd);
-                    return;
-                }
-
-                // Abort if focus already moved away to another window
-                if (NativeMethods.GetForegroundWindow() != targetHwnd)
-                {
-                    CancelPendingTimer(targetHwnd);
-                    return;
-                }
-
-                // If user is holding left mouse button (e.g. clicking titlebar to drag an unfocused window),
-                // wait briefly and cancel if the window moves so we never yank it away mid-drag.
-                bool leftBtnDown = (NativeMethods.GetAsyncKeyState((int)Keys.LButton) & 0x8000) != 0;
-                if (leftBtnDown)
-                {
-                    NativeMethods.RECT curRect;
-                    if (hasInitialRect && NativeMethods.GetWindowRect(targetHwnd, out curRect))
-                    {
-                        if (Math.Abs(curRect.Left - initialRect.Left) > 3 || Math.Abs(curRect.Top - initialRect.Top) > 3)
-                        {
-                            CancelPendingTimer(targetHwnd);
-                            return;
-                        }
-                    }
-
-                    dragWaitAttempts++;
-                    if (dragWaitAttempts >= MaxDragWaitAttempts)
-                    {
-                        CancelPendingTimer(targetHwnd);
-                        return;
-                    }
-
-                    t.Interval = DragCheckIntervalMs;
-                    return;
-                }
-
-                CancelPendingTimer(targetHwnd);
-
-                // Even if mouse was just released, cancel if user dragged the window to a new position
-                NativeMethods.RECT finalRect;
-                if (hasInitialRect && NativeMethods.GetWindowRect(targetHwnd, out finalRect))
-                {
-                    if (Math.Abs(finalRect.Left - initialRect.Left) > 3 || Math.Abs(finalRect.Top - initialRect.Top) > 3)
-                    {
-                        return;
-                    }
-                }
-
-                ProcessFocusCandidate(targetHwnd);
-            };
-            _pendingTimers[hwnd] = t;
-            t.Start();
+                if (rememberFirst && candidate.Identity.Matches(hwnd)) MarkSeen(hwnd);
+                Complete(candidate, true);
+            }
+            WindowCenterEngine.Cancel(hwnd);
         }
 
-        private void ProcessNewWindowCandidate(IntPtr hwnd)
+        private void ProcessCandidate(Candidate candidate)
         {
-            if (_disposed || hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd))
+            IntPtr hwnd = candidate.Window;
+            if (!StillAllowed(candidate) || candidate.Age.ElapsedMilliseconds > CandidateLifetimeMs)
             {
+                if (candidate.First && candidate.Identity.Matches(hwnd)) MarkSeen(hwnd);
+                Complete(candidate, true);
                 return;
             }
-
-            AppConfig cfg = _getConfig();
-            if (cfg == null || !cfg.AutoCenterEnabled)
+            NativeMethods.RECT current;
+            if (!NativeMethods.GetWindowRect(hwnd, out current) ||
+                !WindowCenterEngine.SamePosition(current, candidate.InitialRect))
             {
+                if (candidate.First && candidate.Identity.Matches(hwnd)) MarkSeen(hwnd);
+                Complete(candidate, true);
                 return;
             }
+            if (WindowCenterEngine.LeftButtonDown || candidate.Started) return;
 
-            if (_seenWindows.Contains(hwnd))
+            candidate.Timer.Stop();
+            candidate.Started = true;
+            WindowCenterEngine.RequestCenter(hwnd, _getConfig(), true, () => StillAllowed(candidate), result =>
             {
-                return;
-            }
-
-            CenterResult result = WindowCenterEngine.CenterWindow(hwnd, cfg, true);
-            if (result.Succeeded)
-            {
-                _seenWindows.Add(hwnd);
-                ScheduleSizeSettleRecheck(hwnd, result.TargetX, result.TargetY);
-            }
-            else if (NativeMethods.IsWindowVisible(hwnd) && !NativeMethods.IsWindowCloaked(hwnd))
-            {
-                // If it was maximized, remember it so we don't keep retrying on show events
-                if (NativeMethods.IsZoomed(hwnd))
+                if (result.Retryable && candidate.Age.ElapsedMilliseconds < CandidateLifetimeMs)
                 {
-                    _seenWindows.Add(hwnd);
-                }
-            }
-        }
-
-        private void ProcessFocusCandidate(IntPtr hwnd)
-        {
-            if (_disposed || hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd))
-            {
-                return;
-            }
-
-            AppConfig cfg = _getConfig();
-            if (cfg == null || !cfg.AutoCenterEnabled || !cfg.AutoCenterOnFocus)
-            {
-                return;
-            }
-
-            CenterResult result = WindowCenterEngine.CenterWindow(hwnd, cfg, true);
-            if (result.Succeeded)
-            {
-                _seenWindows.Add(hwnd);
-            }
-        }
-
-        private void ScheduleSizeSettleRecheck(IntPtr hwnd, int placedX, int placedY)
-        {
-            CancelSettleTimer(hwnd);
-
-            NativeMethods.RECT placedVisual;
-            if (!NativeMethods.TryGetExtendedFrameBounds(hwnd, out placedVisual))
-            {
-                if (!NativeMethods.GetWindowRect(hwnd, out placedVisual))
-                {
+                    candidate.Started = false;
+                    candidate.Timer.Start();
                     return;
                 }
-            }
-
-            int initialW = placedVisual.Width;
-            int initialH = placedVisual.Height;
-
-            Timer t = new Timer();
-            t.Interval = SizeSettleDelayMs;
-            t.Tick += delegate
-            {
-                t.Stop();
-                t.Dispose();
-                _settleTimers.Remove(hwnd);
-
-                if (_disposed || !NativeMethods.IsWindow(hwnd) || !NativeMethods.IsWindowVisible(hwnd) ||
-                    NativeMethods.IsIconic(hwnd) || NativeMethods.IsZoomed(hwnd))
-                {
-                    return;
-                }
-
-                // Never yank if user is currently dragging or already moved the window
-                if ((NativeMethods.GetAsyncKeyState((int)Keys.LButton) & 0x8000) != 0)
-                {
-                    return;
-                }
-
-                AppConfig cfg = _getConfig();
-                if (cfg == null || !cfg.AutoCenterEnabled)
-                {
-                    return;
-                }
-
-                NativeMethods.RECT curWin;
-                if (!NativeMethods.GetWindowRect(hwnd, out curWin))
-                {
-                    return;
-                }
-
-                int expectedX = placedX;
-                int expectedY = placedY;
-                int latestX;
-                int latestY;
-                if (WindowCenterEngine.TryGetLastPlacedPosition(hwnd, out latestX, out latestY))
-                {
-                    expectedX = latestX;
-                    expectedY = latestY;
-                }
-
-                if (Math.Abs(curWin.Left - expectedX) > 4 || Math.Abs(curWin.Top - expectedY) > 4)
-                {
-                    return;
-                }
-
-                NativeMethods.RECT curVisual;
-                if (!NativeMethods.TryGetExtendedFrameBounds(hwnd, out curVisual))
-                {
-                    curVisual = curWin;
-                }
-
-                if (Math.Abs(curVisual.Width - initialW) > 4 || Math.Abs(curVisual.Height - initialH) > 4)
-                {
-                    WindowCenterEngine.CenterWindow(hwnd, cfg, true);
-                }
-            };
-            _settleTimers[hwnd] = t;
-            t.Start();
+                if ((candidate.First || result.Succeeded) && candidate.Identity.Matches(hwnd)) MarkSeen(hwnd);
+                Complete(candidate, false);
+            });
         }
 
-        private void CancelSettleTimer(IntPtr hwnd)
+        private bool StillAllowed(Candidate candidate)
         {
-            Timer existing;
-            if (_settleTimers.TryGetValue(hwnd, out existing))
-            {
-                _settleTimers.Remove(hwnd);
-                existing.Stop();
-                existing.Dispose();
-            }
+            AppConfig config = _getConfig();
+            return !_disposed && _active && config.AutoCenterEnabled && !candidate.Cancelled &&
+                candidate.Identity.Matches(candidate.Window) &&
+                (candidate.First || (candidate.Focus && config.AutoCenterOnFocus &&
+                                     NativeMethods.GetForegroundWindow() == candidate.Window));
         }
 
-        private void OnCleanupTick(object sender, EventArgs e)
+        private void Complete(Candidate candidate, bool cancel)
         {
-            WindowCenterEngine.PruneDeadPlacedPositions();
-            if (_seenWindows.Count == 0)
-            {
-                return;
-            }
-
-            List<IntPtr> dead = new List<IntPtr>();
-            foreach (IntPtr h in _seenWindows)
-            {
-                if (!NativeMethods.IsWindow(h))
-                {
-                    dead.Add(h);
-                }
-            }
-            for (int i = 0; i < dead.Count; i++)
-            {
-                _seenWindows.Remove(dead[i]);
-                WindowCenterEngine.ClearLastPlacedPosition(dead[i]);
-            }
+            candidate.Cancelled = cancel;
+            candidate.Timer.Dispose();
+            _pending.Remove(candidate.Window);
         }
 
-        private void CancelPendingTimer(IntPtr hwnd)
+        private bool WasSeen(IntPtr hwnd)
         {
-            Timer existing;
-            if (_pendingTimers.TryGetValue(hwnd, out existing))
-            {
-                _pendingTimers.Remove(hwnd);
-                existing.Stop();
-                existing.Dispose();
-            }
+            WindowCenterEngine.WindowIdentity identity;
+            return _seen.TryGetValue(hwnd, out identity) && identity.Matches(hwnd);
         }
 
-        private void ClearPendingTimers()
+        private void MarkSeen(IntPtr hwnd)
         {
-            foreach (KeyValuePair<IntPtr, Timer> pair in _pendingTimers)
-            {
-                pair.Value.Stop();
-                pair.Value.Dispose();
-            }
-            _pendingTimers.Clear();
+            _seen[hwnd] = new WindowCenterEngine.WindowIdentity(hwnd);
+        }
 
-            foreach (KeyValuePair<IntPtr, Timer> pair in _settleTimers)
-            {
-                pair.Value.Stop();
-                pair.Value.Dispose();
-            }
-            _settleTimers.Clear();
+        private void Maintain(object sender, EventArgs e)
+        {
+            RefreshHooks();
+            foreach (IntPtr hwnd in new List<IntPtr>(_seen.Keys))
+                if (!WasSeen(hwnd)) _seen.Remove(hwnd);
         }
 
         public void Dispose()
         {
-            if (_disposed)
-            {
-                return;
-            }
+            if (_disposed) return;
             _disposed = true;
             Stop();
-            _cleanupTimer.Dispose();
+            _maintenance.Dispose();
         }
     }
 }

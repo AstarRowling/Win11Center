@@ -119,79 +119,70 @@ namespace Win11Center
 
         public static HotkeyBinding Parse(string text, HotkeyBinding fallback)
         {
-            if (text == null)
-            {
-                return fallback != null ? fallback.Clone() : new HotkeyBinding();
-            }
 
-            string trimmed = text.Trim();
-            if (trimmed.Length == 0)
-            {
-                return new HotkeyBinding();
-            }
+            HotkeyBinding binding;
+            return TryParse(text, out binding) ? binding : (fallback ?? new HotkeyBinding()).Clone();
+        }
 
-            string[] tokens = trimmed.Split(new char[] { '+' }, StringSplitOptions.RemoveEmptyEntries);
-            if (tokens.Length == 1)
+        public const string ReservedF12Message = "F12 由 Windows 保留，请选择其他快捷键。";
+
+        public static bool TryParse(string text, out HotkeyBinding binding)
+        {
+            binding = new HotkeyBinding();
+            if (text == null) return false;
+            if (text.Trim().Length == 0) return true;
+
+            string[] tokens = text.Split('+');
+            Keys key = Keys.None;
+            if (tokens.Length == 1 && TryParseSpecificModifierAlias(tokens[0].Trim(), out key))
             {
-                Keys singleMod;
-                if (TryParseSpecificModifierAlias(tokens[0].Trim(), out singleMod))
-                {
-                    return new HotkeyBinding(0, singleMod);
-                }
+                binding = new HotkeyBinding(0, key);
+                return true;
             }
 
             uint mods = 0;
-            Keys key = Keys.None;
-            for (int i = 0; i < tokens.Length; i++)
+            foreach (string token in tokens)
             {
-                string t = tokens[i].Trim();
-                if (string.Equals(t, "Ctrl", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(t, "Control", StringComparison.OrdinalIgnoreCase))
+                string name = token.Trim();
+                uint flag = 0;
+                switch (name.ToUpperInvariant())
                 {
-                    mods |= NativeMethods.MOD_CONTROL;
+                    case "CTRL": case "CONTROL": flag = NativeMethods.MOD_CONTROL; break;
+                    case "ALT": flag = NativeMethods.MOD_ALT; break;
+                    case "SHIFT": flag = NativeMethods.MOD_SHIFT; break;
+                    case "WIN": case "WINDOWS": flag = NativeMethods.MOD_WIN; break;
                 }
-                else if (string.Equals(t, "Alt", StringComparison.OrdinalIgnoreCase))
+                if (flag != 0)
                 {
-                    mods |= NativeMethods.MOD_ALT;
+                    if ((mods & flag) != 0) return false;
+                    mods |= flag;
+                    continue;
                 }
-                else if (string.Equals(t, "Shift", StringComparison.OrdinalIgnoreCase))
+
+                // Enum.TryParse also accepts numeric values and comma-separated flags.
+                if (key != Keys.None || name.Length == 0 || !char.IsLetter(name[0]) ||
+                    name.IndexOf(',') >= 0 || !Enum.TryParse<Keys>(name, true, out key) ||
+                    !IsRegularHotkeyKey(key))
                 {
-                    mods |= NativeMethods.MOD_SHIFT;
-                }
-                else if (string.Equals(t, "Win", StringComparison.OrdinalIgnoreCase) ||
-                         string.Equals(t, "Windows", StringComparison.OrdinalIgnoreCase))
-                {
-                    mods |= NativeMethods.MOD_WIN;
-                }
-                else
-                {
-                    try
-                    {
-                        key = (Keys)Enum.Parse(typeof(Keys), t, true);
-                    }
-                    catch
-                    {
-                        return fallback != null ? fallback.Clone() : new HotkeyBinding();
-                    }
+                    return false;
                 }
             }
 
-            if (key == Keys.None && CountModifierBits(mods) >= 2)
-            {
-                return new HotkeyBinding(mods, Keys.None);
-            }
+            if (key == Keys.None ? CountModifierBits(mods) < 2 : mods == 0 && !IsStandaloneHotkeyKey(key))
+                return false;
+            binding = new HotkeyBinding(mods, key);
+            return true;
+        }
 
-            if (mods == 0 && IsStandaloneHotkeyKey(key))
-            {
-                return new HotkeyBinding(0, key);
-            }
+        public static bool IsRegularHotkeyKey(Keys key)
+        {
+            return (int)key > (int)Keys.XButton2 && (int)key < 255 &&
+                key != Keys.F12 && Enum.IsDefined(typeof(Keys), key) && !IsModifierOnlyKey(key);
+        }
 
-            if (mods == 0 || key == Keys.None || IsModifierOnlyKey(key))
-            {
-                return fallback != null ? fallback.Clone() : new HotkeyBinding();
-            }
-
-            return new HotkeyBinding(mods, key);
+        public static bool IsModifierChord(uint mask, int physicalKeyCount)
+        {
+            return physicalKeyCount >= 2 && CountModifierBits(mask) == physicalKeyCount;
         }
 
         public static bool IsSpecificModifierKey(Keys key)
@@ -204,7 +195,7 @@ namespace Win11Center
 
         public static bool IsStandaloneHotkeyKey(Keys key)
         {
-            return (key >= Keys.F1 && key <= Keys.F24) ||
+            return (key >= Keys.F1 && key <= Keys.F24 && key != Keys.F12) ||
                    key == Keys.Pause ||
                    key == Keys.Scroll;
         }
@@ -339,6 +330,8 @@ namespace Win11Center
     {
         public const string DefaultRegistryKeyPath = @"Software\Win11Center";
 
+        public string ReadError;
+        public string LoadWarning;
         public HotkeyBinding CenterHotkey;
         public bool AutoCenterEnabled;
         public bool AutoCenterOnFocus;
@@ -370,6 +363,8 @@ namespace Win11Center
         public AppConfig Clone()
         {
             AppConfig copy = new AppConfig();
+            copy.ReadError = ReadError;
+            copy.LoadWarning = LoadWarning;
             copy.CenterHotkey = CenterHotkey.Clone();
             copy.AutoCenterEnabled = AutoCenterEnabled;
             copy.AutoCenterOnFocus = AutoCenterOnFocus;
@@ -387,70 +382,128 @@ namespace Win11Center
             return LoadFromRegistry(DefaultRegistryKeyPath);
         }
 
+
+        private const string ActiveSlotName = "ActiveConfigSlot";
+        private const string FirstRunSeenName = "FirstRunSeen";
+        private const string SnapshotVersion = "1";
+
         public static AppConfig LoadFromRegistry(string subKeyPath)
         {
             AppConfig cfg = new AppConfig();
-            if (string.IsNullOrEmpty(subKeyPath))
-            {
-                return cfg;
-            }
-
             try
             {
                 using (RegistryKey reg = Registry.CurrentUser.OpenSubKey(subKeyPath, false))
                 {
-                    if (reg == null)
+                    if (reg == null) return cfg;
+                    object active = reg.GetValue(ActiveSlotName);
+                    if (active != null)
                     {
-                        return cfg;
-                    }
+                        int slot = active is int ? (int)active : -1;
+                        if (slot != 0 && slot != 1)
+                            throw new InvalidDataException("活动配置版本无效。");
 
-                    object centerVal = reg.GetValue("CenterHotkey");
-                    if (centerVal != null)
-                    {
-                        cfg.CenterHotkey = HotkeyBinding.Parse(centerVal.ToString(), cfg.CenterHotkey);
-                    }
-
-                    cfg.AutoCenterEnabled = ReadBool(reg, "AutoCenterEnabled", cfg.AutoCenterEnabled);
-                    cfg.AutoCenterOnFocus = ReadBool(reg, "AutoCenterOnFocus", cfg.AutoCenterOnFocus);
-                    cfg.AutoCenterDialogs = ReadBool(reg, "AutoCenterDialogs", cfg.AutoCenterDialogs);
-                    cfg.RestoreMaximizedOnManual = ReadBool(reg, "RestoreMaximizedOnManual", cfg.RestoreMaximizedOnManual);
-                    cfg.VisualCenterBias = ReadBool(reg, "VisualCenterBias", cfg.VisualCenterBias);
-                    cfg.ShowFirstRunBalloon = ReadBool(reg, "ShowFirstRunBalloon", cfg.ShowFirstRunBalloon);
-
-                    object monVal = reg.GetValue("MonitorMode");
-                    if (monVal != null)
-                    {
-                        try
+                        if (!TryReadSnapshot(reg.GetValue("Config" + slot) as string[], out cfg))
                         {
-                            cfg.MonitorMode = (TargetMonitorMode)Enum.Parse(typeof(TargetMonitorMode), monVal.ToString(), true);
-                        }
-                        catch
-                        {
+                            if (!TryReadSnapshot(reg.GetValue("Config" + (1 - slot)) as string[], out cfg))
+                                throw new InvalidDataException("无法读取配置及上一个版本。");
+                            cfg.LoadWarning = "已载入上一个可用的配置版本。";
                         }
                     }
-
-                    object exclVal = reg.GetValue("ExcludedProcesses");
-                    if (exclVal != null)
+                    else
                     {
-                        cfg.ExcludedProcesses.Clear();
-                        string[] items = exclVal.ToString().Split(new char[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries);
-                        for (int j = 0; j < items.Length; j++)
-                        {
-                            string normalized = NormalizeProcessName(items[j]);
-                            if (normalized.Length > 0 && !ContainsIgnoreCase(cfg.ExcludedProcesses, normalized))
-                            {
-                                cfg.ExcludedProcesses.Add(normalized);
-                            }
-                        }
+                        cfg = ReadLegacyConfig(reg);
                     }
+                    if (ReadBool(reg, FirstRunSeenName, false)) cfg.ShowFirstRunBalloon = false;
                 }
+                return cfg;
             }
-            catch
+            catch (Exception ex)
             {
-                // Return defaults on read failure
+                return new AppConfig { ReadError = ex.Message };
             }
+        }
 
+        private static AppConfig ReadLegacyConfig(RegistryKey reg)
+        {
+            AppConfig cfg = new AppConfig();
+            ReadHotkey(cfg, reg.GetValue("CenterHotkey") as string);
+            cfg.AutoCenterEnabled = ReadBool(reg, "AutoCenterEnabled", cfg.AutoCenterEnabled);
+            cfg.AutoCenterOnFocus = ReadBool(reg, "AutoCenterOnFocus", cfg.AutoCenterOnFocus);
+            cfg.AutoCenterDialogs = ReadBool(reg, "AutoCenterDialogs", cfg.AutoCenterDialogs);
+            cfg.RestoreMaximizedOnManual = ReadBool(reg, "RestoreMaximizedOnManual", cfg.RestoreMaximizedOnManual);
+            cfg.VisualCenterBias = ReadBool(reg, "VisualCenterBias", cfg.VisualCenterBias);
+            cfg.ShowFirstRunBalloon = ReadBool(reg, "ShowFirstRunBalloon", cfg.ShowFirstRunBalloon);
+            cfg.MonitorMode = ParseMonitorMode(Convert.ToString(reg.GetValue("MonitorMode")));
+
+            string excluded = reg.GetValue("ExcludedProcesses") as string;
+            if (!string.IsNullOrEmpty(excluded))
+            {
+                foreach (string item in excluded.Split(new char[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    // Legacy values are basenames. Demo.exe previously meant Demo.exe.exe.
+                    string name = item.Trim();
+                    if (name.Length > 0 && !ContainsIgnoreCase(cfg.ExcludedProcesses, name + ".exe"))
+                        cfg.ExcludedProcesses.Add(name + ".exe");
+                }
+                if (excluded.IndexOfAny(new char[] { ',', ';' }) >= 0)
+                    cfg.LoadWarning = (cfg.LoadWarning ?? "") + "旧版名单使用逗号或分号分隔。若程序名包含这些字符，请重新选择。";
+            }
             return cfg;
+        }
+
+        private static void ReadHotkey(AppConfig cfg, string value)
+        {
+            if (value == null) return;
+            HotkeyBinding binding;
+            if (HotkeyBinding.TryParse(value, out binding))
+                cfg.CenterHotkey = binding;
+            else
+                cfg.LoadWarning = Array.Exists(value.Split('+'), token => string.Equals(token.Trim(), "F12", StringComparison.OrdinalIgnoreCase))
+                    ? HotkeyBinding.ReservedF12Message + " 已恢复为默认快捷键。"
+                    : "配置中的快捷键无效，已恢复为默认快捷键。";
+        }
+
+        private static TargetMonitorMode ParseMonitorMode(string text)
+        {
+            TargetMonitorMode mode;
+            return text != null && text.IndexOf(',') < 0 && Enum.TryParse<TargetMonitorMode>(text, true, out mode) &&
+                Enum.IsDefined(typeof(TargetMonitorMode), mode)
+                ? mode : TargetMonitorMode.WindowMonitor;
+        }
+
+        private string[] CreateSnapshot()
+        {
+            List<string> values = new List<string> {
+                SnapshotVersion, "key=" + CenterHotkey.Serialize(),
+                AutoCenterEnabled.ToString(), AutoCenterOnFocus.ToString(), AutoCenterDialogs.ToString(),
+                RestoreMaximizedOnManual.ToString(), VisualCenterBias.ToString(), MonitorMode.ToString(),
+                ShowFirstRunBalloon.ToString()
+            };
+            values.AddRange(ExcludedProcesses);
+            return values.ToArray();
+        }
+
+        private static bool TryReadSnapshot(string[] values, out AppConfig cfg)
+        {
+            cfg = new AppConfig();
+            if (values == null || values.Length < 9 || values[0] != SnapshotVersion) return false;
+            if (!bool.TryParse(values[2], out cfg.AutoCenterEnabled) ||
+                !bool.TryParse(values[3], out cfg.AutoCenterOnFocus) ||
+                !bool.TryParse(values[4], out cfg.AutoCenterDialogs) ||
+                !bool.TryParse(values[5], out cfg.RestoreMaximizedOnManual) ||
+                !bool.TryParse(values[6], out cfg.VisualCenterBias) ||
+                !bool.TryParse(values[8], out cfg.ShowFirstRunBalloon))
+                return false;
+
+            if (!values[1].StartsWith("key=", StringComparison.Ordinal)) return false;
+            ReadHotkey(cfg, values[1].Substring(4));
+            cfg.MonitorMode = ParseMonitorMode(values[7]);
+            for (int i = 9; i < values.Length; i++)
+            {
+                if (values[i].Length > 0 && !ContainsIgnoreCase(cfg.ExcludedProcesses, values[i]))
+                    cfg.ExcludedProcesses.Add(values[i]);
+            }
+            return true;
         }
 
         public void Save()
@@ -460,22 +513,43 @@ namespace Win11Center
 
         public void SaveToRegistry(string subKeyPath)
         {
+            if (ReadError != null) throw new InvalidOperationException("配置读取失败：" + ReadError);
             using (RegistryKey reg = Registry.CurrentUser.CreateSubKey(subKeyPath))
             {
-                if (reg == null)
+                if (reg == null) throw new InvalidOperationException("无法打开配置注册表项。");
+                object activeValue = reg.GetValue(ActiveSlotName);
+                int slot = activeValue is int ? (int)activeValue : -1;
+                if (activeValue != null)
                 {
-                    throw new InvalidOperationException("无法创建或打开配置注册表项。");
+                    AppConfig previous;
+                    if (slot != 0 && slot != 1)
+                        throw new InvalidDataException("活动配置版本无效。");
+                    if (!TryReadSnapshot(reg.GetValue("Config" + slot) as string[], out previous))
+                    {
+                        if (!TryReadSnapshot(reg.GetValue("Config" + (1 - slot)) as string[], out previous))
+                            throw new InvalidDataException("无法读取配置及上一个版本。");
+                        // Promote the verified fallback before staging into the damaged slot.
+                        slot = 1 - slot;
+                        reg.SetValue(ActiveSlotName, slot, RegistryValueKind.DWord);
+                    }
                 }
 
-                reg.SetValue("CenterHotkey", CenterHotkey.Serialize(), RegistryValueKind.String);
-                reg.SetValue("AutoCenterEnabled", AutoCenterEnabled ? 1 : 0, RegistryValueKind.DWord);
-                reg.SetValue("AutoCenterOnFocus", AutoCenterOnFocus ? 1 : 0, RegistryValueKind.DWord);
-                reg.SetValue("AutoCenterDialogs", AutoCenterDialogs ? 1 : 0, RegistryValueKind.DWord);
-                reg.SetValue("RestoreMaximizedOnManual", RestoreMaximizedOnManual ? 1 : 0, RegistryValueKind.DWord);
-                reg.SetValue("VisualCenterBias", VisualCenterBias ? 1 : 0, RegistryValueKind.DWord);
-                reg.SetValue("MonitorMode", MonitorMode.ToString(), RegistryValueKind.String);
-                reg.SetValue("ShowFirstRunBalloon", ShowFirstRunBalloon ? 1 : 0, RegistryValueKind.DWord);
-                reg.SetValue("ExcludedProcesses", string.Join(",", ExcludedProcesses.ToArray()), RegistryValueKind.String);
+                int next = slot == 0 ? 1 : 0;
+                string name = "Config" + next;
+                string[] snapshot = CreateSnapshot();
+                reg.SetValue(name, snapshot, RegistryValueKind.MultiString);
+                string[] readBack = reg.GetValue(name) as string[];
+                if (readBack == null || !System.Linq.Enumerable.SequenceEqual(snapshot, readBack))
+                    throw new IOException("配置写入后的校验失败。");
+                reg.SetValue(ActiveSlotName, next, RegistryValueKind.DWord);
+            }
+        }
+
+        public static void MarkFirstRunSeen()
+        {
+            using (RegistryKey reg = Registry.CurrentUser.CreateSubKey(DefaultRegistryKeyPath))
+            {
+                if (reg != null) reg.SetValue(FirstRunSeenName, 1, RegistryValueKind.DWord);
             }
         }
 
@@ -544,28 +618,29 @@ namespace Win11Center
         public static void CleanAllTraces(out string errorMessage)
         {
             List<string> errors = new List<string>();
+            List<string> cleared = new List<string>();
 
             try
             {
                 Registry.CurrentUser.DeleteSubKeyTree(DefaultRegistryKeyPath, false);
+                cleared.Add("当前账户的注册表配置");
             }
             catch (Exception ex)
             {
                 errors.Add("清理配置注册表失败：" + ex.Message);
             }
 
-            string startupErr;
-            if (!StartupManager.SetStartupEnabled(false, out startupErr))
-            {
-                errors.Add("取消开机自启失败：" + startupErr);
-            }
+            Func<string> undoStartup;
+            string startupErr = StartupManager.ApplyStartupChange(false, null, out undoStartup);
+            if (startupErr.Length > 0) errors.Add(startupErr);
+            else cleared.Add("当前账户的自启入口");
 
             // Also clean any legacy Win11Center.ini if present from earlier builds
-            TryDeleteLegacyFile(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Win11Center.ini"));
+            TryDeleteLegacyFile(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Win11Center.ini"), cleared, errors);
             string appDataDir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Win11Center");
-            TryDeleteLegacyFile(Path.Combine(appDataDir, "Win11Center.ini"));
+            TryDeleteLegacyFile(Path.Combine(appDataDir, "Win11Center.ini"), cleared, errors);
             try
             {
                 if (Directory.Exists(appDataDir) &&
@@ -573,26 +648,30 @@ namespace Win11Center
                     Directory.GetDirectories(appDataDir).Length == 0)
                 {
                     Directory.Delete(appDataDir, false);
+                    cleared.Add(appDataDir);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                errors.Add("清理旧配置目录失败：" + appDataDir + "：" + ex.Message);
             }
 
-            errorMessage = errors.Count > 0 ? string.Join(Environment.NewLine, errors.ToArray()) : string.Empty;
+            errorMessage = errors.Count == 0 ? "" : "已清理或不存在：" +
+                (cleared.Count == 0 ? "无" : string.Join("、", cleared.ToArray())) + Environment.NewLine +
+                "未完成或无法确认：" + Environment.NewLine + string.Join(Environment.NewLine, errors.ToArray());
         }
 
-        private static void TryDeleteLegacyFile(string path)
+        private static void TryDeleteLegacyFile(string path, List<string> cleared, List<string> errors)
         {
             try
             {
-                if (File.Exists(path))
-                {
-                    File.Delete(path);
-                }
+                File.Delete(path);
+                cleared.Add(path);
             }
-            catch
+            catch (DirectoryNotFoundException) { cleared.Add(path); }
+            catch (Exception ex)
             {
+                errors.Add("清理旧配置文件失败：" + path + "：" + ex.Message);
             }
         }
 
@@ -613,11 +692,8 @@ namespace Win11Center
                 return string.Empty;
             }
             string s = name.Trim();
-            if (s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-            {
-                s = s.Substring(0, s.Length - 4);
-            }
-            return s.Trim();
+            if (s.Length == 0 || s.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return string.Empty;
+            return s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? s : s + ".exe";
         }
 
         public static bool ContainsIgnoreCase(List<string> list, string value)
