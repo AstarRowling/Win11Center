@@ -417,6 +417,8 @@ namespace Win11Center
         public bool Busy { get { return _busy; } }
         private Panel _settingsContent;
         private Panel _settingsFooter;
+        private Control _firstGroup;
+        private Control _lastButton;
         private bool _fittingWorkArea;
         private bool _inMoveLoop;
         private string _fittedDisplay;
@@ -441,7 +443,8 @@ namespace Win11Center
         private ListBox _lstExcluded;
         private TextBox _txtProcessName;
         private Label _lblStatus;
-        private string _accountStatus;
+        private string _permissionStatus;
+        private int _testSequence;
         private Control _hoveredDisabledControl;
         private Form _activePicker;
 
@@ -486,7 +489,7 @@ namespace Win11Center
         protected override void OnResizeEnd(EventArgs e)
         {
             base.OnResizeEnd(e);
-            if (Visible) FitToWorkingArea();
+            if (Visible && Screen.FromHandle(Handle).DeviceName != _fittedDisplay) FitToWorkingArea();
         }
 
         protected override void OnLocationChanged(EventArgs e)
@@ -516,8 +519,16 @@ namespace Win11Center
                 _fittedDisplay = screen.DeviceName;
                 Rectangle area = screen.WorkingArea;
                 Size nonClient = Size - ClientSize;
-                Size desired = new Size(_settingsContent.AutoScrollMinSize.Width + SystemInformation.VerticalScrollBarWidth,
-                    _settingsContent.AutoScrollMinSize.Height + _settingsFooter.Height);
+                // Use scaled control bounds in document coordinates, even when scrolled.
+                Point scroll = _settingsContent.AutoScrollPosition;
+                int margin = _firstGroup.Left - scroll.X;
+                Size content = new Size(_firstGroup.Width + 2 * margin,
+                    _lastButton.Bottom - scroll.Y + margin / 2);
+                _settingsContent.AutoScrollMinSize = content;
+                if (WindowState != FormWindowState.Normal) return;
+                Size desired = new Size(content.Width, content.Height + _settingsFooter.Height);
+                if (desired.Height > area.Height - nonClient.Height)
+                    desired.Width += SystemInformation.VerticalScrollBarWidth;
                 ClientSize = new Size(Math.Max(1, Math.Min(desired.Width, area.Width - nonClient.Width)),
                     Math.Max(1, Math.Min(desired.Height, area.Height - nonClient.Height)));
                 Location = new Point(Math.Max(area.Left, Math.Min(Left, area.Right - Width)),
@@ -540,7 +551,8 @@ namespace Win11Center
             if (IsDisposed) return;
             _startupState = state;
             if (state.AccountsDiffer)
-                _lblStatus.Text = _accountStatus + "（登录账户 " + (state.SessionAccount ?? "未确认") + "）";
+                _toolTip.SetToolTip(_lblStatus, _toolTip.GetToolTip(_lblStatus) +
+                    "\n登录账户：" + (state.SessionAccount ?? "未确认"));
             _toolTip.SetToolTip(_chkStartup, state.Description);
             _chkStartup.Text = state.Error != null ? "自启状态未知" :
                 state.HasDisabledTask && !state.Enabled ? "自启任务已停用" : "开机自动启动";
@@ -923,15 +935,15 @@ namespace Win11Center
             _lblStatus.ForeColor = Color.FromArgb(80, 80, 80);
             _lblStatus.Tag = "muted";
             _lblStatus.Location = new Point(pad, y + 2);
-            _lblStatus.Text = _accountStatus = elevated
-                ? "管理员权限  |  " + StartupManager.RunningAccount
-                : "普通权限  |  " + StartupManager.RunningAccount;
+            _lblStatus.Text = _permissionStatus = elevated
+                ? "当前权限：管理员（可居中高权限窗口）"
+                : "当前权限：普通权限（无法居中管理员窗口）";
             Controls.Add(_lblStatus);
             _toolTip.SetToolTip(
                 _lblStatus,
-                elevated
+                "运行账户：" + StartupManager.RunningAccount + "\n" + (elevated
                     ? "当前以管理员权限运行，可以居中任务管理器、设备管理器、管理员终端等高权限窗口，\n受管理员保护的标准安装目录可使用计划任务自启。"
-                    : "受 Windows UIPI 安全机制限制，普通权限下无法移动以管理员身份运行的窗口（如任务管理器）。\n如需支持，可点击下方「以管理员身份重启」进行提权。");
+                    : "受 Windows UIPI 安全机制限制，普通权限下无法移动以管理员身份运行的窗口（如任务管理器）。\n如需支持，可点击下方「以管理员身份重启」进行提权。"));
 
             y += 28;
 
@@ -991,7 +1003,8 @@ namespace Win11Center
                 if (control == btnSave || control == btnCancel) continue;
                 _settingsContent.Controls.Add(control);
             }
-            _settingsContent.AutoScrollMinSize = new Size(ClientSize.Width, y + 40);
+            _firstGroup = grpHotkeys;
+            _lastButton = btnClean;
 
             Controls.Add(_settingsContent);
             Controls.Add(_settingsFooter);
@@ -1292,13 +1305,17 @@ namespace Win11Center
         private void OnTestCenterSelf(object sender, EventArgs e)
         {
             AppConfig previewCfg = CollectUiConfig();
+            int sequence = ++_testSequence;
             _lblStatus.Text = "正在定位本窗口…";
-            WindowCenterEngine.RequestCenter(Handle, previewCfg, false, () => !IsDisposed, result =>
+            WindowCenterEngine.RequestCenter(Handle, previewCfg, false, () => !IsDisposed, async result =>
             {
-                if (IsDisposed) return;
+                if (IsDisposed || sequence != _testSequence) return;
                 _lblStatus.Text = result.Succeeded
                     ? "居中位置  (" + result.TargetX + ", " + result.TargetY + ")"
                     : "居中未完成  " + result.Message;
+                await Task.Delay(3000);
+                if (!IsDisposed && sequence == _testSequence)
+                    _lblStatus.Text = _permissionStatus;
             });
         }
 
